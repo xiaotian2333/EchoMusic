@@ -152,7 +152,15 @@ function fixture(t, name = 'Search', overrides = {}) {
 
     '@/stores/setting': { useSettingStore: () => setting },
     '@/stores/playlist': { usePlaylistStore: () => ({}) },
-    '@/stores/player': { usePlayerStore: () => ({}) },
+    '@/stores/player': {
+      usePlayerStore: () => ({
+        $state: {},
+        resumeScopes: [],
+        resumeRecordForScope: () => undefined,
+        // 定位按钮要求有当前播放曲目，否则直接返回
+        currentTrackId: '2',
+      }),
+    },
     '@/composables/usePageScroll': { useScrollContainer: () => scroll },
     '@/composables/useRouteTabs': {
       useRouteTabs: () => ({
@@ -167,6 +175,35 @@ function fixture(t, name = 'Search', overrides = {}) {
     '@/utils/songList': { sortSongs: (songs) => songs, filterSongsByQuery: (songs) => songs },
     './search/searchHelpers': helpers,
     '@/views/search/searchHelpers': helpers,
+    '@/stores/user': { useUserStore: () => ({ info: { userid: '' } }) },
+    '@/stores/toast': {
+      useToastStore: () => ({ info() {}, success() {}, warning() {}, error() {} }),
+    },
+    '@/stores/player/resume': {
+      // 归属过滤：真实实现会静音刚删掉的续播卡，这里给等价的最小实现。
+      activeResumeClaim: (state, fromQueues) => state?.resumeClaim ?? fromQueues ?? null,
+      RESUME_SCOPE_LABEL: {
+        audiobook: '有声',
+        album: '专辑',
+        artist: '歌手',
+        playlist: '歌单',
+      },
+      resumeRecordForScope: () => undefined,
+    },
+    '@/utils/resumeHint': {
+      requestResumeHintPlay: () => {},
+      takeResumeHintRequest: () => false,
+      navigateResumeTarget: async () => true,
+      RESUME_LOCATE_FAILED_TEXT: '定位续播记录失败，请稍后重试',
+      resumeHintRequest: { key: '', token: 0, consumed: 0 },
+      resumeHintState: { open: false },
+      dismissResumeHint: () => {},
+    },
+    '@/utils/format': { formatDuration: () => '00:00' },
+    '@/utils/playlistRoute': { resolvePlaylistRoute: () => ({ id: '', type: null }) },
+    '@/composables/useTabDoubleClickTop': {
+      useTabDoubleClickTop: () => ({ onTabPointerDown() {}, onTabDoubleClick() {} }),
+    },
     '@/utils/logger': { logger: { info() {} } },
     './useTitlebarSort': { useTitlebarSort() {} },
     '@vueuse/core': { useResizeObserver() {} },
@@ -201,6 +238,7 @@ function fixture(t, name = 'Search', overrides = {}) {
         song: 'songResults',
         special: 'playlistResults',
         album: 'albumResults',
+        longaudio: 'longaudioResults',
         author: 'artistResults',
         mv: 'mvResults',
       }[type]
@@ -794,6 +832,7 @@ test('移除歌词分类后单曲结果仍支持筛选、计数、排序、播�
   let located = 0;
   f.view.songResultsPanelRef.value = { scrollToActive: () => located++ };
   f.view.handleSongLocate();
+  await flush();
   assert.equal(located, 1);
   f.view.songSearchQuery.value = '晚风';
   f.respond(() => page([], 0));
@@ -801,13 +840,20 @@ test('移除歌词分类后单曲结果仍支持筛选、计数、排序、播�
   assert.equal(f.view.songSearchQuery.value, '');
 });
 
-test('搜索页仅保留五个分类且第五项正确激活 MV 面板', async (t) => {
-  assert.deepEqual(helpers.TAB_SEARCH_TYPES, ['song', 'special', 'album', 'author', 'mv']);
+test('搜索页仅保留六个分类且第六项正确激活 MV 面板', async (t) => {
+  assert.deepEqual(helpers.TAB_SEARCH_TYPES, [
+    'song',
+    'special',
+    'album',
+    'longaudio',
+    'author',
+    'mv',
+  ]);
   const f = fixture(t);
   f.route.query.q = 'keyword';
-  f.view.selectSearchTab(4);
+  f.view.selectSearchTab(5);
   await flush();
-  assert.equal(f.view.activeTabIndex.value, 4);
+  assert.equal(f.view.activeTabIndex.value, 5);
   assert.equal(f.view.activeSearchType.value, 'mv');
   assert.equal(f.view.searchSkeletonMode.value, 'video');
   assert.equal(f.calls.length, 1);
@@ -827,7 +873,7 @@ test('搜索页仅保留五个分类且第五项正确激活 MV 面板', async (
   };
   visit(render({}, [], {}, vue.proxyRefs(f.view), {}, {}));
   const header = nodes.find((node) => node?.type === f.view.SearchHeader);
-  assert.deepEqual(header.props.tabs, ['单曲', '歌单', '专辑', '歌手', 'MV']);
+  assert.deepEqual(header.props.tabs, ['单曲', '歌单', '专辑', '有声', '歌手', 'MV']);
   const panel = nodes.find((node) => node?.type === f.view.SearchGridResultsPanel);
   assert.equal(panel.props.active, true);
   assert.equal(panel.props.items, f.view.mvCards.value);
