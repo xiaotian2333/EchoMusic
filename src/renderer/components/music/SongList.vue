@@ -521,6 +521,7 @@ isPlaying.value = playerStore.isPlaying;
 
 onBeforeUnmount(() => {
   cancelLocation();
+  clearFlash();
   if (playingStateTimer) clearTimeout(playingStateTimer);
   if (stickyOffsetFrame) cancelAnimationFrame(stickyOffsetFrame);
   clearStickyOffsetCache();

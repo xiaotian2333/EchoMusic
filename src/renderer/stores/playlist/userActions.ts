@@ -259,7 +259,11 @@ export const userActions = {
     }
     return false;
   },
-  async unfavoriteAlbum(this: UserActionsStoreShape, albumId: string | number) {
+  async unfavoriteAlbum(
+    this: UserActionsStoreShape,
+    albumId: string | number,
+    options: { refresh?: boolean } = {},
+  ) {
     const isCurrent = captureCollectionScope(this);
     try {
       const targetId = String(albumId);
@@ -270,7 +274,9 @@ export const userActions = {
       if (!listId) return false;
       const res = await deletePlaylist(listId);
       if (isCurrent() && res && typeof res === 'object' && 'status' in res && res.status === 1) {
-        await this.fetchUserPlaylists();
+        // 批量调用方传 refresh:false，循环结束后自己统一刷新一次，
+        // 免得 N 张专辑打出 N 次完整列表请求。
+        if (options.refresh !== false) await this.fetchUserPlaylists();
         return isCurrent();
       }
     } catch (e) {

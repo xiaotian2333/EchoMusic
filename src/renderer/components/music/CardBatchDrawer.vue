@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useVModel } from '@vueuse/core';
 import Drawer from '@/components/ui/Drawer.vue';
 import DrawerHeader from '@/components/ui/DrawerHeader.vue';
@@ -63,6 +63,16 @@ const reset = () => {
   selectedKeys.value = [];
   busy.value = false;
 };
+
+// 抽屉是单实例，batchTarget 会从「专辑」切到「歌手」：每次打开都从空选择开始；
+// 关闭时（不在执行中）也清掉，旧 key 换成别的类型后可能和新列表 id 重合造成误选。
+watch(open, (value) => {
+  if (value) {
+    reset();
+    return;
+  }
+  if (!busy.value) reset();
+});
 
 const run = async () => {
   if (busy.value || selectedKeys.value.length === 0) return;

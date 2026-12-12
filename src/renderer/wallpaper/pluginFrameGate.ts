@@ -46,9 +46,10 @@ export const pluginFrames = (root: Document): HTMLIFrameElement[] =>
   Array.from(root.querySelectorAll('iframe'));
 
 export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() => void) => {
-  // 认到过 ack 的插件窗口。插件页重载后 contentWindow 会换一个新对象，这里自然
-  // 失效，于是又要重新等 ack —— 重载后掉了门控的插件不会被当成受控。
-  const acked = new WeakSet<Window>();
+  // ack 按 iframe 元素记，不按 contentWindow：同一个 iframe 内导航（reload、路由跳转）
+  // 时 WindowProxy 的身份不变，按窗口记会把重载后的新文档当成旧文档已经回过话；
+  // 元素上的 load 事件才是「这个框里换了一份文档」的信号，收到就把旧的 ack 作废。
+  const ackedFrames = new WeakSet<HTMLIFrameElement>();
   let reported: boolean | null = null;
   let ackTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -66,17 +67,15 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
   // 只要有一个帧回过话就算受控。插件会在壁纸页里插别的 iframe（内嵌视频、统计帧之类），
   // 它们不会回 ack；要求每帧都回话会把这种壁纸误判成不受控，主进程就把它收起来了。
   const anyAcked = (frames: HTMLIFrameElement[]): boolean =>
-    frames.some((frame) => {
-      const win = frame.contentWindow;
-      return win !== null && acked.has(win);
-    });
+    frames.some((frame) => ackedFrames.has(frame));
 
   const sync = (): void => {
     const frames = pluginFrames(document);
     if (!frames.length) {
-      // 没插件在画：把状态清掉，下次装上新插件重新判定。
+      // 没插件在画：没有谁需要被冻住，按「受控」上报，让主进程清掉此前记下的
+      // pluginFrameUnsupported —— 否则插件帧全部消失后它还一直按「不受控」处理。
       clearAckTimer();
-      reported = null;
+      report(true);
       return;
     }
     const mode = readWallpaperFrameMode();
@@ -100,19 +99,29 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
     if (!data || data.channel !== PLUGIN_FRAME_ACK) return;
     // 只认页面里那些插件帧发来的 ack。
     const frames = pluginFrames(document);
-    const fromPlugin = frames.some((frame) => frame.contentWindow === event.source);
-    if (!fromPlugin || !event.source) return;
-    acked.add(event.source as Window);
+    const fromFrame = frames.find((frame) => frame.contentWindow === event.source);
+    if (!fromFrame || !event.source) return;
+    ackedFrames.add(fromFrame);
     if (!anyAcked(frames)) return;
     clearAckTimer();
     report(true);
+  };
+
+  // iframe 里的文档（重新）加载完成：这个框的旧 ack 属于上一份文档，作废并重新等。
+  // load 不冒泡，借 document 的捕获阶段收；图片等子资源的 load 不在插件帧列表里，
+  // 不会误伤 ack。
+  const onLoad = (event: Event): void => {
+    const frames = pluginFrames(document);
+    const target = event.target as HTMLIFrameElement | null;
+    if (target && frames.includes(target)) ackedFrames.delete(target);
+    sync();
   };
 
   const ackWaitMs = options.ackWaitMs ?? ACK_WAIT_MS;
   const unsubscribeMode = onWallpaperFrameModeChange(() => sync());
   const timer = setInterval(sync, options.repostMs ?? REPOST_MS);
   window.addEventListener('message', onMessage);
-  document.addEventListener('load', sync, true);
+  document.addEventListener('load', onLoad, true);
   sync();
 
   return () => {
@@ -120,6 +129,6 @@ export const startPluginFrameGate = (options: PluginFrameGateOptions = {}): (() 
     clearInterval(timer);
     unsubscribeMode();
     window.removeEventListener('message', onMessage);
-    document.removeEventListener('load', sync, true);
+    document.removeEventListener('load', onLoad, true);
   };
 };

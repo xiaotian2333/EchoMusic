@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 
 const listeners = new Map();
+const documentListeners = new Map();
 const frames = [];
 const posted = [];
 const windowStub = {
@@ -12,8 +13,8 @@ const windowStub = {
 };
 const documentStub = {
   querySelectorAll: () => frames,
-  addEventListener() {},
-  removeEventListener() {},
+  addEventListener: (type, handler) => documentListeners.set(type, handler),
+  removeEventListener: (type) => documentListeners.delete(type),
   head: { appendChild() {} },
 };
 
@@ -148,7 +149,7 @@ test('插件不回 ack 时报告不受控', async () => {
   stop();
 });
 
-test('页面里没有插件画面时不报告，停止后摘掉监听', async () => {
+test('页面里没有插件画面时按受控上报一次，停止后摘掉监听', async () => {
   frames.splice(0, frames.length);
   const reports = [];
   const stop = api.startPluginFrameGate({
@@ -157,12 +158,80 @@ test('页面里没有插件画面时不报告，停止后摘掉监听', async ()
     repostMs: 1000,
   });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.deepEqual(reports, []);
+  assert.deepEqual(reports, [true], '没有插件帧时主进程不必按「不受控」把窗口收起来');
   stop();
   assert.equal(listeners.has('message'), false);
+  assert.equal(documentListeners.has('load'), false);
 });
 
-test('插件页重载、门控丢了之后重新判定为不受控', async () => {
+test('插件帧全部消失后通知主进程恢复受控', async () => {
+  frames.splice(0, frames.length, frame());
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 30,
+    repostMs: 20,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(reports, [false]);
+  frames.splice(0, frames.length);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(reports, [false, true], '插件帧消失后要清掉 pluginFrameUnsupported');
+  stop();
+});
+
+test('同一个 iframe 内重载（contentWindow 身份不变）后旧 ack 作废，重新等待 ack', async () => {
+  posted.length = 0;
+  const first = frame();
+  frames.splice(0, frames.length, first);
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 40,
+    repostMs: 1000,
+  });
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: first.contentWindow,
+  });
+  assert.deepEqual(reports, [true]);
+
+  // reload / 路由跳转：还是同一个 iframe 元素、同一个 contentWindow（WindowProxy
+  // 身份稳定），只是里面的文档换了一份 —— load 事件就是「换文档」的信号。
+  documentListeners.get('load')({ target: first });
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.deepEqual(reports, [true, false], '新文档没重新 ack 之前不能算受控');
+
+  // 新文档补回 ack：恢复受控
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: first.contentWindow,
+  });
+  assert.deepEqual(reports, [true, false, true]);
+  stop();
+});
+
+test('图片等子资源的 load 事件不影响已认到的 ack', async () => {
+  const plugin = frame();
+  frames.splice(0, frames.length, plugin);
+  const reports = [];
+  const stop = api.startPluginFrameGate({
+    onSupportChange: (supported) => reports.push(supported),
+    ackWaitMs: 40,
+    repostMs: 1000,
+  });
+  listeners.get('message')({
+    data: { channel: api.PLUGIN_FRAME_ACK },
+    source: plugin.contentWindow,
+  });
+  assert.deepEqual(reports, [true]);
+  documentListeners.get('load')({ target: { tagName: 'IMG' } });
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.deepEqual(reports, [true], '图片加载不该把插件重新判成不受控');
+  stop();
+});
+
+test('插件重建 iframe（换成新元素）后要重新 ack 才算受控', async () => {
   posted.length = 0;
   const first = frame();
   frames.splice(0, frames.length, first);
@@ -178,7 +247,7 @@ test('插件页重载、门控丢了之后重新判定为不受控', async () =>
   });
   assert.deepEqual(reports, [true]);
 
-  // 重载成了一份新文档：contentWindow 换了对象，之前的 ack 不再算数。
+  // 插件删掉旧 iframe、插了一个新的：新元素没回过话，ack 不继承。
   frames.splice(0, frames.length, frame());
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(reports, [true, false]);

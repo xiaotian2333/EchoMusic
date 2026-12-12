@@ -1022,6 +1022,7 @@ watch(listOpen, async (open) => {
 onBeforeUnmount(() => {
   cancelFlies();
   clearPendingClick();
+  clearWheel();
   document.removeEventListener('pointerdown', onRevealOutside, true);
   wrapObserver?.disconnect();
   wrapObserver = null;

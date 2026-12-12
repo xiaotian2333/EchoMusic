@@ -1,0 +1,3 @@
+# 文本文件统一在仓库里存 LF：检出时按平台处理（Windows 默认 core.autocrlf=true），
+# 避免个别文件被编辑器整体改成 CRLF 后 diff 爆炸、blame 被整文件覆盖。
+* text=auto

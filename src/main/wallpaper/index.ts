@@ -25,6 +25,7 @@ import {
   type WallpaperSurface,
 } from './window';
 import { resolveWallpaperFrame, type WallpaperFramePolicy } from './policy';
+import { resolveLyricRect } from './lyricRect';
 import {
   DEFAULT_WALLPAPER_SETTINGS,
   frameRateOf,
@@ -40,6 +41,10 @@ import {
 import log from '../logger';
 
 const surfaces = new Map<string, WallpaperSurface>();
+// 窗口创建期间 monitor 已经启动、surface 还没进表：这段时间报「窗口没了」不能直接丢，
+// 先记下来，等创建完成再让它走正常的重建路径，否则这块屏会带着一个死窗口注册进表。
+const creating = new Set<string>();
+const creationLost = new Set<string>();
 let enabled = false;
 let quitting = false;
 let settings: WallpaperSettings = { ...DEFAULT_WALLPAPER_SETTINGS };
@@ -261,6 +266,8 @@ const applyPolicy = () => {
     // 插件自绘的壁纸（3D 皮肤那类）跑自己的渲染循环，宿主冻住的只是宿主自己的画：
     // 插件照旧全速跑，实测 143 帧/秒。这种插件只能靠「窗口看不见」来止住，所以
     // 判定为停在原地时连窗口一起收起来。接了帧率契约的插件会回 ack，不会走到这里。
+    // 暂停 + 保留画面（pauseBehavior='freeze'）刻意不收：用户要的是画面留在桌面上，
+    // 隐藏窗口会把整张壁纸一起抹掉；不受控插件在这段时间继续动画是已知取舍。
     const effective =
       surface.pluginFrameUnsupported && policy.reason === 'covered'
         ? { ...policy, visible: false }
@@ -410,7 +417,11 @@ const LOSS_WINDOW_MS = 60_000;
  */
 const handleSurfaceLost = (displayId: string) => {
   const surface = surfaces.get(displayId);
-  if (!surface) return;
+  if (!surface) {
+    // 还在创建：等创建完成后由 createSurfacesFor 丢弃并走重建，见 creationLost。
+    if (creating.has(displayId)) creationLost.add(displayId);
+    return;
+  }
   surfaces.delete(displayId);
   // 窗口可能还活着（Explorer 只是把它藏了起来）：一并销毁。只摘记录不销毁的话，
   // 会留下一个没人管、也不在 surfaces 里的僵尸窗口。
@@ -488,21 +499,43 @@ const createSurfacesFor = async (displays: Display[]) => {
     }
     targets.push(display);
   }
-  // 每个窗口都要单独加载一遍前端页面，串行会把启动时间乘以屏幕块数，这里并行建。
-  const created = await Promise.all(
-    targets.map((display) =>
-      createWallpaperSurface(display, handleOcclusion, () => handleSurfaceLost(String(display.id))),
-    ),
-  );
+  // 记下「正在创建」的屏：这段时间 monitor 报窗口丢失时先不处理，避免死窗口被注册。
+  for (const display of targets) {
+    const id = String(display.id);
+    creationLost.delete(id);
+    creating.add(id);
+  }
+  let created: Array<WallpaperSurface | null> = [];
+  try {
+    // 每个窗口都要单独加载一遍前端页面，串行会把启动时间乘以屏幕块数，这里并行建。
+    created = await Promise.all(
+      targets.map((display) =>
+        createWallpaperSurface(display, handleOcclusion, () =>
+          handleSurfaceLost(String(display.id)),
+        ),
+      ),
+    );
+  } finally {
+    for (const display of targets) creating.delete(String(display.id));
+  }
   for (const [index, surface] of created.entries()) {
     if (!surface) {
       const displayId = targets[index] ? String(targets[index].id) : '';
-      if (displayId) scheduleMountRetry(displayId);
+      if (displayId) {
+        creationLost.delete(displayId);
+        scheduleMountRetry(displayId);
+      }
       continue;
     }
     clearMountRetry(surface.displayId);
     surfaces.set(surface.displayId, surface);
     watchSurface(surface);
+    // 创建期间 monitor 已经报过「窗口没了」：先注册再交给 handleSurfaceLost，
+    // 让它按正常路径摘表、销毁，并带上重复消失的保护重建一次。
+    if (creationLost.delete(surface.displayId)) {
+      log.warn('[Wallpaper] 创建期间桌面层窗口已丢失，丢弃并重建', surface.displayId);
+      handleSurfaceLost(surface.displayId);
+    }
   }
 };
 
@@ -736,27 +769,14 @@ export const registerWallpaperHandlers = (): void => {
     );
     if (!surface) return null;
     if (!rect || typeof rect !== 'object') throw new Error('Invalid lyric rect');
-    const dpr = Number(rect.dpr) > 0 ? Number(rect.dpr) : 1;
-    const width = Math.round(Number(rect.width) * dpr);
-    const height = Math.round(Number(rect.height) * dpr);
-    // 渲染层给的是 CSS 像素（相对窗口左上角），换成屏幕物理像素再交给原生。
-    // 宽高为 0 表示当前没有歌词区域：判定退回整块屏的覆盖率。
-    surface.lyricRect =
-      width > 0 && height > 0
-        ? {
-            // surface.nativeRect 是屏幕物理像素，渲染层给的是「窗口内 CSS 像素 × dpr」，
-            // 两边同单位才能相加；混用会让副屏（DIP 原点不为 0）的遮挡区域整体偏移。
-            x: Math.round(surface.nativeRect.x + Number(rect.left) * dpr),
-            y: Math.round(surface.nativeRect.y + Number(rect.top) * dpr),
-            width,
-            height,
-          }
-        : null;
+    // 有限值校验、物理像素换算与屏幕范围收敛都在 resolveLyricRect 里：
+    // 坏值按「没有歌词区域」处理，原生侧不会拿到 NaN 或溢出 i32 的坐标。
+    surface.lyricRect = resolveLyricRect(rect, surface.nativeRect);
     surface.monitor?.setLyricRect(
       surface.lyricRect?.x ?? 0,
       surface.lyricRect?.y ?? 0,
-      width,
-      height,
+      surface.lyricRect?.width ?? 0,
+      surface.lyricRect?.height ?? 0,
     );
     return null;
   });

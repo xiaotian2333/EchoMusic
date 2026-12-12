@@ -198,3 +198,37 @@ test('删的是别的桶时不动当前认领', () => {
   assert.equal(state.resumeScopes.length, 1);
   assert.equal(state.resumeScopes[0].kind, 'audiobook');
 });
+
+test('同 id 双桶按 updatedAt 留较新的，而不是插入顺序的第一条', () => {
+  const line = (entry, updatedAt) => ({ position: 30, duration: 600, updatedAt, entry });
+  const state = fresh();
+  // 两条记录线各自对得上，但旧数据把较旧的 album 桶排在了前面
+  state.resumePositions['5'] = { 'album:100': line('album:100', 100) };
+  state.resumePositions['6'] = { 'audiobook:100': line('audiobook:100', 200) };
+  state.resumeScopes.push(
+    { ...scope('album', '100', '5'), updatedAt: 100 },
+    { ...scope('audiobook', '100', '6'), updatedAt: 200 },
+  );
+  resume.dedupeAlbumAudiobookScopes(state);
+  assert.deepEqual(
+    state.resumeScopes.map((item) => item.kind + ':' + item.id),
+    ['audiobook:100'],
+    '要留较新的有声桶',
+  );
+  assert.equal(state.resumeScopes[0].trackId, '6');
+  assert.equal(state.resumePositions['5'], undefined, '被清掉那条线一并丢弃');
+  assert.ok(state.resumePositions['6']?.['audiobook:100']);
+});
+
+test('双桶都找不到记录线时，回退到按 updatedAt 留新的', () => {
+  const state = fresh();
+  state.resumeScopes.push(
+    { ...scope('album', '100', '5'), updatedAt: 100 },
+    { ...scope('audiobook', '100', '6'), updatedAt: 200 },
+  );
+  resume.dedupeAlbumAudiobookScopes(state);
+  assert.deepEqual(
+    state.resumeScopes.map((item) => item.kind + ':' + item.id),
+    ['audiobook:100'],
+  );
+});

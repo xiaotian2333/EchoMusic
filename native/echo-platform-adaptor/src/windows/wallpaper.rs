@@ -582,11 +582,13 @@ impl WallpaperMonitor {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = if width > 0 && height > 0 {
+            // 调用方（主进程）已把矩形夹在屏幕范围内；这里仍用饱和加法兜底，
+            // 避免异常坐标在 debug 下 panic、release 下回绕成负的右/下边界。
             Some(CoverRect {
                 left: x,
                 top: y,
-                right: x + width,
-                bottom: y + height,
+                right: x.saturating_add(width),
+                bottom: y.saturating_add(height),
             })
         } else {
             None

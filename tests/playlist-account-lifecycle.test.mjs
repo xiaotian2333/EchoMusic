@@ -516,6 +516,25 @@ for (const [method, args, result] of mutations) {
   });
 }
 
+test('unfavoriteAlbum: refresh:false 不逐条刷新，默认路径保持原有刷新', async () => {
+  let deletes = 0;
+  const { store } = setup({
+    deletePlaylist: async () => {
+      deletes += 1;
+      return { status: 1 };
+    },
+  });
+  let refreshes = 0;
+  store.fetchUserPlaylists = async () => {
+    refreshes += 1;
+  };
+  assert.equal(await store.unfavoriteAlbum(14, { refresh: false }), true);
+  assert.equal(deletes, 1);
+  assert.equal(refreshes, 0, '批量路径由调用方统一刷新');
+  assert.equal(await store.unfavoriteAlbum(14), true);
+  assert.equal(refreshes, 1, '单条路径照旧自动刷新');
+});
+
 test('creation discards its returned ID when the account changes while refreshing', async () => {
   const refresh = deferred();
   const { store, reset } = setup();

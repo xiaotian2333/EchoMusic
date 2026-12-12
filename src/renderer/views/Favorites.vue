@@ -450,26 +450,38 @@ const isAudiobookAlbum = (album: AlbumLike) =>
   albumCategories.value[albumCategoryKey(album)] === '2';
 
 const fetchMissingAlbumCategories = async () => {
+  if (albumCategoriesLoading.value) return;
   const generation = albumCategoriesGeneration;
-  const ids = Array.from(
-    new Set(
-      favoritedAlbums.value
-        .map((album) => albumCategoryKey(album))
-        .filter((id) => id.length > 0 && albumCategories.value[id] === undefined),
-    ),
-  );
-  if (!ids.length || albumCategoriesLoading.value) return;
+  const missingIds = () =>
+    Array.from(
+      new Set(
+        favoritedAlbums.value
+          .map((album) => albumCategoryKey(album))
+          .filter((id) => id.length > 0 && albumCategories.value[id] === undefined),
+      ),
+    );
+  const ids = missingIds();
+  if (!ids.length) return;
   albumCategoriesLoading.value = true;
+  let fetched = false;
   try {
     const categories = await getAlbumCategories(ids);
     if (generation !== albumCategoriesGeneration) return;
     const next = { ...albumCategories.value };
     for (const id of ids) next[id] = categories.get(id) === '2' ? '2' : '1';
     albumCategories.value = next;
+    fetched = true;
   } catch {
     // 回查失败时类别保持未知，收藏页按音乐专辑展示，不阻塞列表
   } finally {
-    if (generation === albumCategoriesGeneration) albumCategoriesLoading.value = false;
+    // 换账号时 generation 已经变了，这里也要放开：否则 loading 一直挂着，
+    // 新账号的收藏永远补查不到类别。
+    albumCategoriesLoading.value = false;
+  }
+  // 请求进行期间新收藏的专辑不在这次 ids 里：成功后再补一轮（失败不重试，
+  // 等列表下次变化再触发，避免接口挂掉时空转）。
+  if (fetched && generation === albumCategoriesGeneration) {
+    void fetchMissingAlbumCategories();
   }
 };
 
@@ -825,7 +837,8 @@ const confirmCardBatch = async (keys: string[]): Promise<number> => {
       } else if (tab === 'users') {
         if (!isApiSuccess(await deleteUserFollow({ tuid: key }))) failed += 1;
       } else if (tab === 'albums' || tab === 'audiobooks') {
-        if (!(await playlistStore.unfavoriteAlbum(key))) failed += 1;
+        // 单次调用不各自刷新列表，循环结束后统一刷一次，避免 N 张专辑 N 次全量请求。
+        if (!(await playlistStore.unfavoriteAlbum(key, { refresh: false }))) failed += 1;
       } else {
         // 收藏页里的卡片本该都已收藏，仍先确认一次：toggle 对未收藏的视频会反向收藏。
         await videoCollectionStore.ensureLoaded();
@@ -840,6 +853,9 @@ const confirmCardBatch = async (keys: string[]): Promise<number> => {
   if (tab === 'singers' || tab === 'users') {
     followedLoaded.value = false;
     await fetchFollowed();
+  } else if (tab === 'albums' || tab === 'audiobooks') {
+    // 整批结束后统一刷新一次收藏列表（成功与否都刷：失败项可能已在别处变化）。
+    await playlistStore.fetchUserPlaylists();
   }
   return failed;
 };
