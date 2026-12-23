@@ -295,6 +295,13 @@ export function getEverydayRecommend() {
 }
 
 /**
+ * 获取今日额外 VIP 每日推荐（追加 30 首）
+ */
+export function getEverydayMore() {
+  return request.post('/everyday/more', { platform: 'ios' });
+}
+
+/**
  * 获取风格推荐歌曲
  */
 export function getEverydayStyleRecommend(params: EverydayStyleRecommendParams = {}) {
