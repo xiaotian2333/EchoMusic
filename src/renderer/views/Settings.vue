@@ -299,6 +299,8 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '音量均衡',
       '参考响度',
       'LUFS',
+      '输出增益补偿',
+      'dB',
       '音效管理',
       '播放音效',
       '音效文件',

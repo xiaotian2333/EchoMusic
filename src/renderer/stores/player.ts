@@ -1470,8 +1470,16 @@ export const usePlayerStore = defineStore(
             audioManager.setReferenceLufs(settingStore.volumeNormalizationLufs);
         },
       );
+      // 输出补偿只叠加到本机输出，独立 watch 下发，避免触发音源刷新等其他设置分支。
+      const unsubscribeOutputGainDb = watch(
+        () => settingStore.outputGainDb,
+        (db) => {
+          engine.setOutputGainDb(db);
+        },
+      );
       // 返回清理函数
       return () => {
+        unsubscribeOutputGainDb();
         unsubscribePauseOnDeviceDisconnect();
         unsubscribeTrackTransition();
         unsubscribeSpatialAudio();
@@ -1812,6 +1820,7 @@ export const usePlayerStore = defineStore(
       })();
       engine.setVolumeNormalization(settingStore.volumeNormalization);
       engine.setReferenceLufs(settingStore.volumeNormalizationLufs);
+      engine.setOutputGainDb(settingStore.outputGainDb);
       engine.setLoopFile(false);
       engine.setStallTimeout(settingStore.playbackStallTimeout ?? 8);
       registerSettingWatchers();

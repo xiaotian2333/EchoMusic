@@ -1067,6 +1067,7 @@ export interface IElectronAPI {
       Array<{ name: string; description: string; isDefault?: boolean }>
     >;
     setNormalizationGain: (gainDb: number) => Promise<void>;
+    setOutputGainDb: (db: number) => Promise<void>;
     fade: (from: number, to: number, durationMs: number) => Promise<void>;
     cancelFade: () => Promise<void>;
     pauseWithFade: (savedVolume: number, durationMs: number) => Promise<void>;

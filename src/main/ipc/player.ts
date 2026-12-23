@@ -399,6 +399,11 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     await ref.current?.applyNormalizationGain(gainDb);
   });
 
+  // 只作用于本机 PCM 输出补偿，不转发给投屏/远程音量路由。
+  ipcRegistry.registerHandler('player:set-output-gain-db', (_e, db: number) => {
+    ref.current?.setOutputGainDb(db);
+  });
+
   ipcRegistry.registerHandler(
     'player:fade',
     async (_e, from: number, to: number, durationMs: number) => {

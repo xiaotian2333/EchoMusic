@@ -1018,6 +1018,7 @@ contextBridge.exposeInMainWorld('electron', {
       >,
     setNormalizationGain: (gainDb: number) =>
       ipcRenderer.invoke('player:set-normalization-gain', gainDb),
+    setOutputGainDb: (db: number) => ipcRenderer.invoke('player:set-output-gain-db', db),
     fade: (from: number, to: number, durationMs: number) =>
       ipcRenderer.invoke('player:fade', from, to, durationMs),
     cancelFade: () => ipcRenderer.invoke('player:cancel-fade'),

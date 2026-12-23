@@ -162,6 +162,7 @@ test('audio player registers the bridge before initialization, including after r
       order.push('initialize');
       handler(null, { level: 'info', message: 'initialized' });
     },
+    setOutputGainDb() {},
     destroy() {
       order.push('destroy');
     },
