@@ -269,6 +269,11 @@ const updateYrcDomManual = (timelineMs: number) => {
   }
 };
 
+// 最大滚动位移在刚好露出布局右/下边缘的基础上再预留尾部余量：
+// scrollWidth/clientWidth 取整以及斜体、撇捺字形的外扩墨迹、文字投影都会超出字符排版宽度，
+// 不额外多滚这段距离时，末尾字符的笔画尖端仍可能贴着裁剪边界被削掉一点。
+const SCROLL_END_SAFE_GAP_PX = 12;
+
 const updateScrollManual = (timelineMs: number) => {
   const vertical = lyricLayout.value === 'vertical';
   renderLyricLines.value.forEach((line) => {
@@ -276,9 +281,21 @@ const updateScrollManual = (timelineMs: number) => {
     const content = contentRefs.get(line.key);
     if (!container || !content || !line.line) return;
 
+    // .lyric-line 自带 padding，裁剪区右/下边缘是容器 client 边界，而内容起点在
+    // offsetLeft/offsetTop（含 padding）处；只算 scrollWidth - clientWidth 会少滚这段偏移，
+    // 导致滚到最右/最下后末尾仍被裁掉。offsetLeft/offsetTop 为布局值，不受当前 transform 影响。
     const overflow = vertical
-      ? Math.max(0, content.scrollHeight - container.clientHeight)
-      : Math.max(0, content.scrollWidth - container.clientWidth);
+      ? Math.max(
+          0,
+          content.offsetTop +
+            content.scrollHeight -
+            container.clientHeight +
+            SCROLL_END_SAFE_GAP_PX,
+        )
+      : Math.max(
+          0,
+          content.offsetLeft + content.scrollWidth - container.clientWidth + SCROLL_END_SAFE_GAP_PX,
+        );
     if (overflow <= 0) {
       content.style.transform = vertical ? 'translateY(0px)' : 'translateX(0px)';
       return;
@@ -297,7 +314,7 @@ const updateScrollManual = (timelineMs: number) => {
     let tx = 0;
     if (progress > 0.3) {
       const ratio = (progress - 0.3) / 0.7;
-      tx = -Math.round(overflow * ratio);
+      tx = ratio >= 1 ? -overflow : -Math.round(overflow * ratio);
     }
     content.style.transform = vertical ? `translateY(${tx}px)` : `translateX(${tx}px)`;
   });
