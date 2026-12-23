@@ -16,7 +16,9 @@ import { useLyricSkin } from './composables/useLyricSkin';
 import {
   HOST_SKIN_KEYS,
   LYRIC_SKIN_PORTRAIT_DEFAULTS,
+  hasCustomLyricSkinSecondaryColor,
   resolveLyricSkinColor,
+  resolveLyricSkinSecondaryColor,
 } from './skins/config';
 import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
 import { resolveLyricPageBackground } from '../../../shared/lyricPageBackground';
@@ -182,6 +184,12 @@ const unplayedColor = computed(() =>
     props.colorOverride,
     resolveLyricSkinColor(settings.value.unplayedColor, lyricStore.effectiveUnplayedColor),
   ),
+);
+// 副行仅在显式设置颜色或开启封面取色时下发自定义色，否则保留既有已播/未播叠加样式。
+const secondaryColor = computed(() =>
+  hasCustomLyricSkinSecondaryColor(settings.value)
+    ? resolveLyricSkinSecondaryColor(settings.value, lyricStore.effectivePlayedColor)
+    : '',
 );
 
 // ── 收起逻辑 ──
@@ -454,6 +462,9 @@ defineExpose({
         :font-weight-index="settings.fontWeightIndex"
         :played-color="playedColor"
         :unplayed-color="unplayedColor"
+        :line-spacing-scale="settings.lineSpacingScale"
+        :secondary-spacing-scale="settings.secondarySpacingScale"
+        :secondary-color="secondaryColor"
       />
     </div>
   </div>

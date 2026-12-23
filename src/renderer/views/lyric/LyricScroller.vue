@@ -35,6 +35,12 @@ interface Props {
   fontWeightIndex?: number;
   playedColor?: string;
   unplayedColor?: string;
+  /** 相邻句间距倍率（0.5~2），缺省 1。 */
+  lineSpacingScale?: number;
+  /** 主副歌词间距倍率（0~2），缺省 1。 */
+  secondarySpacingScale?: number;
+  /** 已解析的自定义副行颜色；空值沿用既有已播/未播色叠加透明度。 */
+  secondaryColor?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -50,10 +56,26 @@ const resolvedFontWeightIndex = computed(() =>
 const resolvedFontWeightValue = computed(
   () => LYRIC_FONT_WEIGHTS[Math.max(0, Math.min(8, resolvedFontWeightIndex.value))] ?? 900,
 );
+const resolvedLineSpacingScale = computed(() =>
+  typeof props.lineSpacingScale === 'number' && Number.isFinite(props.lineSpacingScale)
+    ? Math.min(2, Math.max(0.5, props.lineSpacingScale))
+    : 1,
+);
+const resolvedSecondarySpacingScale = computed(() =>
+  typeof props.secondarySpacingScale === 'number' && Number.isFinite(props.secondarySpacingScale)
+    ? Math.min(2, Math.max(0, props.secondarySpacingScale))
+    : 1,
+);
+const rowVerticalPadding = computed(
+  () => `${(props.collapsed ? 3 : 16) * resolvedLineSpacingScale.value}px`,
+);
+const secondaryTopMargin = computed(() => `${4 * resolvedSecondarySpacingScale.value}px`);
 const effectivePlayedColor = computed(() => props.playedColor || lyricStore.effectivePlayedColor);
 const effectiveUnplayedColor = computed(
   () => props.unplayedColor || lyricStore.effectiveUnplayedColor,
 );
+const customSecondaryColor = computed(() => props.secondaryColor?.trim() || '');
+const hasCustomSecondaryColor = computed(() => Boolean(customSecondaryColor.value));
 
 const lyricStore = useLyricStore();
 const playerStore = usePlayerStore();
@@ -120,6 +142,12 @@ const lyricFontFamily = computed(() => settingStore.buildLyricFontFamily());
 const activeYrcBgStyle = computed(
   () =>
     `linear-gradient(to right, ${effectivePlayedColor.value} 50%, ${effectiveUnplayedColor.value} 50%)`,
+);
+// 副行配置了自定义颜色时，副行逐字高亮固定使用该颜色，避免回落到全局已播/未播色。
+const secondaryYrcBgStyle = computed(() =>
+  hasCustomSecondaryColor.value
+    ? `linear-gradient(to right, ${customSecondaryColor.value} 50%, ${customSecondaryColor.value} 50%)`
+    : activeYrcBgStyle.value,
 );
 
 // 判断行是否有逐字数据：只认源歌词自带的逐字时间戳，估算时间轴整行直显。
@@ -548,8 +576,8 @@ watch(
               '--echo-lyric-distance': String(entry.distance),
               '--echo-lyric-abs-distance': String(entry.absDistance),
               '--echo-lyric-scroll-distance': String(entry.scrollDistance),
-              paddingTop: props.collapsed ? '3px' : '16px',
-              paddingBottom: props.collapsed ? '3px' : '16px',
+              paddingTop: rowVerticalPadding,
+              paddingBottom: rowVerticalPadding,
               opacity: props.collapsed
                 ? entry.index === currentIndex || entry.index === currentIndex + 1
                   ? 1
@@ -597,6 +625,7 @@ watch(
                         :style="{
                           fontSize: rubyFontSize,
                           fontWeight: secondaryFontWeight,
+                          opacity: hasCustomSecondaryColor ? 1 : undefined,
                         }"
                       >
                         <span
@@ -606,7 +635,7 @@ watch(
                           data-echo-lyric-char
                           :data-echo-lyric-char-index="ui"
                           data-echo-lyric-secondary-kind="romanized"
-                          :style="{ backgroundImage: activeYrcBgStyle }"
+                          :style="{ backgroundImage: secondaryYrcBgStyle }"
                           >{{ unit.ruby }}</span
                         >
                       </span>
@@ -662,17 +691,19 @@ watch(
               <template v-if="lyricStore.lyricsMode === 'both' && lyricStore.secondaryEnabled">
                 <span
                   v-if="entry.line.romanized?.trim() && !isRubyLine(entry.line)"
-                  class="lyric-subline mt-1 block max-w-full truncate"
+                  class="lyric-subline block max-w-full truncate"
                   data-echo-lyric-secondary
                   data-echo-lyric-secondary-kind="romanized"
                   :style="{
+                    marginTop: secondaryTopMargin,
                     fontSize: secondaryFontSize,
                     fontWeight: secondaryFontWeight,
-                    color:
-                      currentIndex === entry.index && !isYrcLine(entry.line)
+                    color: hasCustomSecondaryColor
+                      ? customSecondaryColor
+                      : currentIndex === entry.index && !isYrcLine(entry.line)
                         ? effectivePlayedColor
                         : effectiveUnplayedColor,
-                    opacity: 0.7,
+                    opacity: hasCustomSecondaryColor ? 1 : 0.7,
                   }"
                 >
                   <!-- 音译逐字高亮 -->
@@ -693,7 +724,7 @@ watch(
                         :data-echo-lyric-char-index="ci"
                         data-echo-lyric-secondary-kind="romanized"
                         :style="{
-                          backgroundImage: activeYrcBgStyle,
+                          backgroundImage: secondaryYrcBgStyle,
                         }"
                         >{{ char.text }}</span
                       >
@@ -705,17 +736,19 @@ watch(
                 </span>
                 <span
                   v-if="entry.line.translated?.trim()"
-                  class="lyric-subline mt-1 block max-w-full truncate"
+                  class="lyric-subline block max-w-full truncate"
                   data-echo-lyric-secondary
                   data-echo-lyric-secondary-kind="translated"
                   :style="{
+                    marginTop: secondaryTopMargin,
                     fontSize: secondaryFontSize,
                     fontWeight: secondaryFontWeight,
-                    color:
-                      currentIndex === entry.index && !isYrcLine(entry.line)
+                    color: hasCustomSecondaryColor
+                      ? customSecondaryColor
+                      : currentIndex === entry.index && !isYrcLine(entry.line)
                         ? effectivePlayedColor
                         : effectiveUnplayedColor,
-                    opacity: 0.55,
+                    opacity: hasCustomSecondaryColor ? 1 : 0.55,
                   }"
                 >
                   <!-- 翻译逐字高亮 -->
@@ -736,7 +769,7 @@ watch(
                         :data-echo-lyric-char-index="ci"
                         data-echo-lyric-secondary-kind="translated"
                         :style="{
-                          backgroundImage: activeYrcBgStyle,
+                          backgroundImage: secondaryYrcBgStyle,
                         }"
                         >{{ char.text }}</span
                       >
@@ -750,17 +783,19 @@ watch(
               <template v-else>
                 <span
                   v-if="lyricStore.lineSecondaryText(entry.line) && !isRubyLine(entry.line)"
-                  class="lyric-subline mt-1 block max-w-full truncate"
+                  class="lyric-subline block max-w-full truncate"
                   data-echo-lyric-secondary
                   :data-echo-lyric-secondary-kind="lyricStore.lyricsMode"
                   :style="{
+                    marginTop: secondaryTopMargin,
                     fontSize: secondaryFontSize,
                     fontWeight: secondaryFontWeight,
-                    color:
-                      currentIndex === entry.index && !isYrcLine(entry.line)
+                    color: hasCustomSecondaryColor
+                      ? customSecondaryColor
+                      : currentIndex === entry.index && !isYrcLine(entry.line)
                         ? effectivePlayedColor
                         : effectiveUnplayedColor,
-                    opacity: 0.7,
+                    opacity: hasCustomSecondaryColor ? 1 : 0.7,
                   }"
                 >
                   <!-- 单模式逐字高亮（音译） -->
@@ -782,7 +817,7 @@ watch(
                         :data-echo-lyric-char-index="ci"
                         data-echo-lyric-secondary-kind="romanized"
                         :style="{
-                          backgroundImage: activeYrcBgStyle,
+                          backgroundImage: secondaryYrcBgStyle,
                         }"
                         >{{ char.text }}</span
                       >
@@ -807,7 +842,7 @@ watch(
                         :data-echo-lyric-char-index="ci"
                         data-echo-lyric-secondary-kind="translated"
                         :style="{
-                          backgroundImage: activeYrcBgStyle,
+                          backgroundImage: secondaryYrcBgStyle,
                         }"
                         >{{ char.text }}</span
                       >

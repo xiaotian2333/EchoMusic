@@ -10,7 +10,17 @@ import { isPageFrozen, onPageFreezeChange } from '@/utils/pageFreeze';
 import { cancelScheduledFrame, scheduleDrawFrame, type FrameHandle } from '@/utils/frameBudget';
 import { extractStaticLyricLines } from '../../../shared/lyrics';
 import { useLyricSkin } from './composables/useLyricSkin';
-import { HOST_SKIN_KEYS, LYRIC_SKIN_KTV_DEFAULTS, type LyricSkinConfigKtv } from './skins/config';
+import {
+  HOST_SKIN_KEYS,
+  KTV_DEFAULT_PLAYED_COLOR,
+  KTV_DEFAULT_UNPLAYED_COLOR,
+  KTV_SECONDARY_COLOR_FALLBACK,
+  LYRIC_SKIN_KTV_DEFAULTS,
+  lyricSkinFontWeight,
+  resolveLyricSkinColor,
+  resolveLyricSkinSecondaryColor,
+  type LyricSkinConfigKtv,
+} from './skins/config';
 
 const props = withDefaults(
   defineProps<{
@@ -28,6 +38,41 @@ const { currentTrack, isResolvedCloudSource, isAudioEffectPresetSelectionDisable
 const { settings } = useLyricSkin<LyricSkinConfigKtv>(HOST_SKIN_KEYS.ktv, LYRIC_SKIN_KTV_DEFAULTS);
 
 const lyricFontFamily = computed(() => settingStore.buildLyricFontFamily());
+const fontWeight = computed(() => lyricSkinFontWeight(Number(settings.value.fontWeightIndex)));
+const lineSpacingScale = computed(() => {
+  const value = Number(settings.value.lineSpacingScale);
+  return Number.isFinite(value) ? Math.min(2, Math.max(0.5, value)) : 1;
+});
+const secondarySpacingScale = computed(() => {
+  const value = Number(settings.value.secondarySpacingScale);
+  return Number.isFinite(value) ? Math.min(2, Math.max(0, value)) : 1;
+});
+const wordFadeWidth = computed(() => {
+  const value = Number(settings.value.wordFadeWidth);
+  return Number.isFinite(value) ? Math.min(1, Math.max(0.05, value)) : 0.05;
+});
+
+// KTV 字色语义对齐 Next LyricColors.ktvPlayed/ktvUnplayed：
+// 皮肤显式颜色/封面取色优先；否则沿用全局设置（含跟随封面），都未设置时回退 KTV 默认色。
+const resolvedPlayedColor = computed(() => {
+  const skin = settings.value.playedColor;
+  if (skin) return resolveLyricSkinColor(skin, KTV_DEFAULT_PLAYED_COLOR);
+  if (lyricStore.playedColor) {
+    return lyricStore.effectivePlayedColor || KTV_DEFAULT_PLAYED_COLOR;
+  }
+  return KTV_DEFAULT_PLAYED_COLOR;
+});
+const resolvedUnplayedColor = computed(() => {
+  const skin = settings.value.unplayedColor;
+  if (skin) return resolveLyricSkinColor(skin, KTV_DEFAULT_UNPLAYED_COLOR);
+  if (lyricStore.unplayedColor) {
+    return lyricStore.effectiveUnplayedColor || KTV_DEFAULT_UNPLAYED_COLOR;
+  }
+  return KTV_DEFAULT_UNPLAYED_COLOR;
+});
+const secondaryColor = computed(() =>
+  resolveLyricSkinSecondaryColor(settings.value, KTV_SECONDARY_COLOR_FALLBACK),
+);
 
 const lyricFilterConfig = computed(() => ({
   enabled: settingStore.lyricFilterEnabled,
@@ -151,6 +196,19 @@ let segmentLayouts: Array<{
   width: number;
   fragments: Array<{ width: number; box: HTMLElement; fill: HTMLElement }>;
 }> = [];
+/** 当前句实际渲染字号（像素），用于按 Next `fade = max(1, em * 1.2 * wordFadeWidth)` 计算渐变宽度。 */
+let stackFontSize = 0;
+
+const readStackFontSize = () => {
+  const stack = currentLayoutRef.value;
+  if (!stack) return 0;
+  const view =
+    (stack as unknown as { ownerDocument?: { defaultView?: Window } }).ownerDocument?.defaultView ??
+    (typeof window !== 'undefined' ? window : undefined);
+  const style = view?.getComputedStyle?.(stack as unknown as Element);
+  const parsed = Number.parseFloat(style?.fontSize ?? '');
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+};
 
 const getTimelineMs = () =>
   timeline.getTimelineMs({ clock: playerStore.playbackClock }, lyricStore.currentTimeOffset, 0);
@@ -223,6 +281,7 @@ const currentSegments = computed(() => {
 });
 
 const measureSegments = () => {
+  stackFontSize = readStackFontSize();
   segmentLayouts = Array.from(
     currentLayoutRef.value?.querySelectorAll<HTMLElement>('.ktv-segment') ?? [],
     (segment) => {
@@ -239,6 +298,8 @@ const measureSegments = () => {
 };
 
 const applyProgress = (timelineMs: number) => {
+  // 对齐 Next LyricLine：渐变量以字号为单位，扫光从 -1.5*fade 行进到 width+0.5*fade。
+  const fade = Math.max(1, stackFontSize * 1.2 * wordFadeWidth.value);
   currentSegments.value.forEach((segment, index) => {
     const layout = segmentLayouts[index];
     if (!layout) return;
@@ -250,6 +311,17 @@ const applyProgress = (timelineMs: number) => {
       // 一个时间片可能包含多字、多空格或跨行：按真实排版宽度填充，而非按字数估宽。
       const filled = fragment.width > 0 ? Math.min(1, Math.max(0, remaining / fragment.width)) : 0;
       fragment.fill.style.setProperty('--ktv-progress', `${(filled * 100).toFixed(2)}%`);
+      if (fragment.width > 0) {
+        const edge = -1.5 * fade + filled * (fragment.width + 2 * fade);
+        fragment.fill.style.setProperty(
+          '--ktv-mask-edge',
+          `${((edge / fragment.width) * 100).toFixed(2)}%`,
+        );
+        fragment.fill.style.setProperty(
+          '--ktv-mask-half',
+          `${((fade / 2 / fragment.width) * 100).toFixed(2)}%`,
+        );
+      }
       remaining -= fragment.width;
     }
   });
@@ -335,16 +407,26 @@ watch(
   { flush: 'post' },
 );
 
-// ── 33ms 逐帧刷新：只在播放且页面可见时运行 ──
+// ── 逐帧刷新：高刷新率关闭时上限 60fps，开启后跟随屏幕刷新率 ──
+const FRAME_INTERVAL = 1000 / 60;
 let rafId: FrameHandle | null = null;
-let lastRafTime = 0;
+let nextFrameTime: number | null = null;
 
 const rafLoop = (timestamp: number) => {
   rafId = null;
-  if (timestamp - lastRafTime >= 33) {
-    lastRafTime = timestamp;
-    refresh();
+  const highRefreshRate = settings.value.highRefreshRate === true;
+  if (!highRefreshRate && nextFrameTime !== null && timestamp + 0.001 < nextFrameTime) {
+    rafId = scheduleDrawFrame('ktv', rafLoop);
+    return;
   }
+  if (highRefreshRate) {
+    nextFrameTime = null;
+  } else {
+    const deadline = nextFrameTime ?? timestamp;
+    const intervals = Math.max(1, Math.floor((timestamp - deadline + 0.001) / FRAME_INTERVAL) + 1);
+    nextFrameTime = deadline + intervals * FRAME_INTERVAL;
+  }
+  refresh();
   rafId = scheduleDrawFrame('ktv', rafLoop);
 };
 
@@ -352,7 +434,7 @@ const isPageVisible = () => document.visibilityState !== 'hidden' && !isPageFroz
 
 const startRaf = () => {
   if (rafId !== null) return;
-  lastRafTime = performance.now();
+  nextFrameTime = null;
   rafId = scheduleDrawFrame('ktv', rafLoop);
 };
 
@@ -408,6 +490,8 @@ watch(
   () => refresh(),
 );
 
+watch(wordFadeWidth, () => applyProgress(getTimelineMs()));
+
 watch(
   [
     visibleLines,
@@ -450,6 +534,12 @@ onUnmounted(() => {
     :style="{
       fontFamily: lyricFontFamily,
       '--ktv-font-scale': String(settings.fontScale || 1),
+      '--ktv-font-weight': String(fontWeight),
+      '--ktv-played-color': resolvedPlayedColor,
+      '--ktv-unplayed-color': resolvedUnplayedColor,
+      '--ktv-secondary-color': secondaryColor,
+      '--ktv-line-spacing-scale': String(lineSpacingScale),
+      '--ktv-secondary-spacing-scale': String(secondarySpacingScale),
     }"
   >
     <div class="ktv-lyrics">
@@ -550,6 +640,9 @@ onUnmounted(() => {
 
 <style scoped>
 .ktv-mode {
+  --ktv-next-bottom: clamp(48px, 7%, 120px);
+  --ktv-current-bottom: clamp(120px, 21%, 320px);
+  --ktv-stack-font-size: calc(clamp(34px, 4vw, 84px) * var(--ktv-font-scale, 1));
   position: relative;
   width: 100%;
   height: 100%;
@@ -565,10 +658,14 @@ onUnmounted(() => {
   user-select: none;
 }
 
-/* 当前句：偏下，留出底部播放控制栏空间；左右对唱按句序奇偶切换靠边 */
+/* 当前句：偏下，留出底部播放控制栏空间；左右对唱按句序奇偶切换靠边。
+   lineSpacingScale 按 Next KtvPlayback 语义缩放当前句与下一句预告之间的间距，下一句锚点保持固定。 */
 .ktv-line-current {
   position: absolute;
-  bottom: clamp(120px, 21%, 320px);
+  bottom: calc(
+    var(--ktv-next-bottom) + (var(--ktv-current-bottom) - var(--ktv-next-bottom)) *
+      var(--ktv-line-spacing-scale, 1)
+  );
   display: flex;
   flex-direction: column;
   max-width: min(74vw, 1400px);
@@ -594,8 +691,8 @@ onUnmounted(() => {
   position: relative;
   display: inline-block;
   max-width: 100%;
-  font-size: calc(clamp(34px, 4vw, 84px) * var(--ktv-font-scale, 1));
-  font-weight: 900;
+  font-size: var(--ktv-stack-font-size);
+  font-weight: var(--ktv-font-weight, 900);
   line-height: 1.18;
   letter-spacing: 0.02em;
   white-space: pre-wrap;
@@ -619,7 +716,7 @@ onUnmounted(() => {
 /* 未唱文字：白字 + 深色描边与投影 */
 .ktv-line-base {
   position: relative;
-  color: #fff;
+  color: var(--ktv-unplayed-color, #fff);
   -webkit-text-stroke: 0.045em rgb(0 0 0 / 55%);
   paint-order: stroke fill;
   text-shadow:
@@ -627,15 +724,24 @@ onUnmounted(() => {
     0 0.02em 0.04em rgb(0 0 0 / 90%);
 }
 
-/* 已唱覆盖层：蓝色字 + 白色描边，通过裁剪宽度模拟 KTV 划词进度 */
+/* 已唱覆盖层：已播字色 + 白色描边，用渐变蒙版沿扫光前沿渐入（宽度对齐 Next wordFadeWidth） */
 .ktv-line-fill {
   position: absolute;
   inset: 0;
-  color: #2442ff;
+  color: var(--ktv-played-color, #2442ff);
   -webkit-text-stroke: 0.06em #fff;
   paint-order: stroke fill;
   text-shadow: 0 0.06em 0.18em rgb(0 0 0 / 85%);
-  clip-path: inset(0 calc(100% - var(--ktv-progress, 0%)) 0 0);
+  -webkit-mask-image: linear-gradient(
+    to right,
+    #000 calc(var(--ktv-mask-edge, -100%) - var(--ktv-mask-half, 0%)),
+    transparent calc(var(--ktv-mask-edge, -100%) + var(--ktv-mask-half, 0%))
+  );
+  mask-image: linear-gradient(
+    to right,
+    #000 calc(var(--ktv-mask-edge, -100%) - var(--ktv-mask-half, 0%)),
+    transparent calc(var(--ktv-mask-edge, -100%) + var(--ktv-mask-half, 0%))
+  );
   pointer-events: none;
 }
 
@@ -643,7 +749,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 0.12em;
-  margin-top: 0.14em;
+  /* 对齐 Next KtvPlayback：主副行间距按当前句字号 * 0.13 再乘 secondarySpacingScale */
+  margin-top: calc(var(--ktv-stack-font-size) * 0.13 * var(--ktv-secondary-spacing-scale, 1));
   max-width: 100%;
 }
 
@@ -657,16 +764,16 @@ onUnmounted(() => {
   font-size: calc(clamp(16px, 1.5vw, 30px) * var(--ktv-font-scale, 1));
   font-weight: 600;
   line-height: 1.35;
-  color: rgb(255 255 255 / 90%);
+  color: var(--ktv-secondary-color, rgb(255 255 255 / 90%));
   text-shadow: 0 0.08em 0.25em rgb(0 0 0 / 85%);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-/* 下一句：位于当前句对侧的白字预告 */
+/* 下一句：位于当前句对侧的字色预告 */
 .ktv-line-next {
   position: absolute;
-  bottom: clamp(48px, 7%, 120px);
+  bottom: var(--ktv-next-bottom);
   max-width: min(68vw, 1200px);
 }
 
@@ -750,10 +857,10 @@ onUnmounted(() => {
 .ktv-next-text {
   display: inline-block;
   font-size: calc(clamp(26px, 2.9vw, 60px) * var(--ktv-font-scale, 1));
-  font-weight: 800;
+  font-weight: var(--ktv-font-weight, 900);
   line-height: 1.2;
   letter-spacing: 0.02em;
-  color: #fff;
+  color: var(--ktv-unplayed-color, #fff);
   -webkit-text-stroke: 0.04em rgb(0 0 0 / 50%);
   paint-order: stroke fill;
   text-shadow: 0 0.06em 0.18em rgb(0 0 0 / 85%);
@@ -776,10 +883,10 @@ onUnmounted(() => {
 .ktv-static-lines p {
   margin: 0;
   font-size: calc(clamp(24px, 2.6vw, 52px) * var(--ktv-font-scale, 1));
-  font-weight: 800;
+  font-weight: var(--ktv-font-weight, 900);
   line-height: 1.25;
   text-align: center;
-  color: #fff;
+  color: var(--ktv-unplayed-color, #fff);
   text-shadow: 0 0.06em 0.18em rgb(0 0 0 / 85%);
   white-space: pre-wrap;
 }

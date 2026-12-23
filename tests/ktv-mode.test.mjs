@@ -48,7 +48,34 @@ const stubs = {
     'import { computed } from "vue"; export const useLyricSkin = () => ({ settings: computed(() => fixture.skinSettings) });',
   './skins/config': `
     export const HOST_SKIN_KEYS = { ktv: 'host:ktv' };
-    export const LYRIC_SKIN_KTV_DEFAULTS = { backgroundVideo: true, videoQuality: 2, fontScale: 1 };
+    export const KTV_DEFAULT_PLAYED_COLOR = '#2442ff';
+    export const KTV_DEFAULT_UNPLAYED_COLOR = '#ffffff';
+    export const KTV_SECONDARY_COLOR_FALLBACK = 'rgb(255 255 255 / 90%)';
+    export const LYRIC_SKIN_KTV_DEFAULTS = {
+      backgroundVideo: true,
+      videoQuality: 2,
+      videoFit: false,
+      fontScale: 1,
+      fontWeightIndex: 8,
+      playedColor: '',
+      unplayedColor: '',
+      secondaryTextColor: '',
+      secondaryUseCoverColor: false,
+      lineSpacingScale: 1,
+      secondarySpacingScale: 1,
+      highRefreshRate: false,
+      wordFadeWidth: 0.05,
+    };
+    export const lyricSkinFontWeight = (index) => {
+      const weights = [100, 200, 300, 400, 500, 600, 700, 800, 900];
+      return weights[Number.isFinite(Number(index)) ? Math.round(Number(index)) : 8] ?? 900;
+    };
+    export const resolveLyricSkinColor = (value, fallback) =>
+      value === '__cover__' ? '#123456' : value || fallback;
+    export const resolveLyricSkinSecondaryColor = (settings, fallback) =>
+      settings.secondaryUseCoverColor
+        ? '#123456'
+        : settings.secondaryTextColor || fallback;
   `,
 };
 
@@ -214,7 +241,21 @@ function setup(t, { interactive = true } = {}) {
       this.targets.clear();
     }
   };
-  fixture.skinSettings = reactive({ backgroundVideo: true, videoQuality: 2, fontScale: 1 });
+  fixture.skinSettings = reactive({
+    backgroundVideo: true,
+    videoQuality: 2,
+    videoFit: false,
+    fontScale: 1,
+    fontWeightIndex: 8,
+    playedColor: '',
+    unplayedColor: '',
+    secondaryTextColor: '',
+    secondaryUseCoverColor: false,
+    lineSpacingScale: 1,
+    secondarySpacingScale: 1,
+    highRefreshRate: false,
+    wordFadeWidth: 0.05,
+  });
   fixture.timelineMs = 1000;
   fixture.settings = reactive({
     lyricFilterEnabled: false,
@@ -441,7 +482,7 @@ test('估算 LRC 忽略固定三秒句尾，长句间隔不是间奏，末句回
   assert.deepEqual(progressOf(tree), ['100.00%', '100.00%']);
 });
 
-test('33ms 刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且卸载清理', async (t) => {
+test('60fps 上限刷新仅写 DOM，暂停 seek 与 visibility/freeze 恢复刷新且卸载清理', async (t) => {
   const { tree, app, listeners } = setup(t);
   await flush();
   fixture.player.isPlaying = true;

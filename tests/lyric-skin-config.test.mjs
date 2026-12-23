@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { transformSync } from 'esbuild';
+import { computed, reactive } from 'vue';
+
+const theme = { coverColor: '#123456', isDark: true };
+const setting = { lyricPageAppearanceMode: 'dark' };
+
+const loadConfigModule = () => {
+  const { code } = transformSync(
+    readFileSync(new URL('../src/renderer/views/lyric/skins/config.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  );
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', code)(
+    (id) => {
+      if (id === '@/stores/theme') return { useThemeStore: () => theme };
+      if (id === '@/stores/lyric') return { LYRIC_COVER_COLOR_VALUE: '__cover__' };
+      if (id === '@/stores/setting') {
+        return {
+          LYRIC_PAGE_INK: '#1a1d22',
+          resolveLyricPageIsDark: (mode, isDark) =>
+            mode === 'light' ? false : mode === 'dark' ? true : isDark,
+          useSettingStore: () => setting,
+        };
+      }
+      if (id === '@/utils/color') {
+        return {
+          DEFAULT_ACCENT: '#0071e3',
+          getNormalizedAccent: (color, isDark) => `${isDark ? 'dark' : 'light'}:${color}`,
+        };
+      }
+      return {};
+    },
+    module,
+    module.exports,
+  );
+  return module.exports;
+};
+
+const config = loadConfigModule();
+
+const settingStore = reactive({
+  lyricsPageSkinConfigs: {},
+  patchLyricSkinConfig(key, values) {
+    this.lyricsPageSkinConfigs = {
+      ...this.lyricsPageSkinConfigs,
+      [key]: { ...values },
+    };
+  },
+  resetLyricSkinConfig(key) {
+    const next = { ...this.lyricsPageSkinConfigs };
+    delete next[key];
+    this.lyricsPageSkinConfigs = next;
+  },
+});
+
+const loadUseLyricSkin = () => {
+  const { code } = transformSync(
+    readFileSync(
+      new URL('../src/renderer/views/lyric/composables/useLyricSkin.ts', import.meta.url),
+      'utf8',
+    ),
+    { loader: 'ts', format: 'cjs' },
+  );
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', code)(
+    (id) => {
+      if (id === 'vue') return { computed };
+      if (id === '@/stores/setting') return { useSettingStore: () => settingStore };
+      if (id === '../skins/config') return config;
+      return {};
+    },
+    module,
+    module.exports,
+  );
+  return module.exports.useLyricSkin;
+};
+
+const { normalizeLyricSkinSettings } = config;
+const defaultText = config.LYRIC_TEXT_STYLE_DEFAULTS;
+
+test('新增分皮肤默认值与 Next 口径一致', () => {
+  assert.equal(defaultText.lineSpacingScale, 1);
+  assert.equal(defaultText.secondarySpacingScale, 1);
+  assert.equal(defaultText.secondaryTextColor, '');
+  assert.equal(defaultText.secondaryUseCoverColor, false);
+
+  for (const defaults of [
+    config.LYRIC_SKIN_COVER_DEFAULTS,
+    config.LYRIC_SKIN_LYRIC_DEFAULTS,
+    config.LYRIC_SKIN_PORTRAIT_DEFAULTS,
+  ]) {
+    assert.equal(defaults.lineSpacingScale, 1);
+    assert.equal(defaults.secondarySpacingScale, 1);
+    assert.equal(defaults.secondaryTextColor, '');
+    assert.equal(defaults.secondaryUseCoverColor, false);
+  }
+
+  const ktv = config.LYRIC_SKIN_KTV_DEFAULTS;
+  assert.equal(ktv.videoFit, false);
+  assert.equal(ktv.fontWeightIndex, 8);
+  assert.equal(ktv.playedColor, '');
+  assert.equal(ktv.unplayedColor, '');
+  assert.equal(ktv.secondaryTextColor, '');
+  assert.equal(ktv.secondaryUseCoverColor, false);
+  assert.equal(ktv.lineSpacingScale, 1);
+  assert.equal(ktv.secondarySpacingScale, 1);
+  assert.equal(ktv.highRefreshRate, false);
+  assert.equal(ktv.wordFadeWidth, 0.05);
+
+  assert.equal(config.LYRIC_SKIN_AMLL_DEFAULTS.wordFadeWidth, 0.5);
+  assert.equal(config.LYRIC_SKIN_AMLL_DEFAULTS.alignPosition, 0.5);
+  assert.equal(config.LYRIC_SKIN_AMLL_DEFAULTS.highRefreshRate, false);
+});
+
+test('配置规范化按 Next 范围夹取数值并回退非法输入', () => {
+  const n = (stored) => normalizeLyricSkinSettings(config.LYRIC_SKIN_KTV_DEFAULTS, stored);
+  assert.equal(n({ fontScale: 9 }).fontScale, 1.4);
+  assert.equal(n({ fontScale: 0.1 }).fontScale, 0.7);
+  assert.equal(n({ fontScale: 'oops' }).fontScale, 1);
+  assert.equal(n({ fontWeightIndex: 99 }).fontWeightIndex, 8);
+  assert.equal(n({ fontWeightIndex: -3 }).fontWeightIndex, 0);
+  assert.equal(n({ fontWeightIndex: 4.6 }).fontWeightIndex, 5);
+  assert.equal(n({ lineSpacingScale: 0.1 }).lineSpacingScale, 0.5);
+  assert.equal(n({ lineSpacingScale: 5 }).lineSpacingScale, 2);
+  assert.equal(n({ secondarySpacingScale: -1 }).secondarySpacingScale, 0);
+  assert.equal(n({ secondarySpacingScale: 3 }).secondarySpacingScale, 2);
+  assert.equal(n({ wordFadeWidth: 0 }).wordFadeWidth, 0.05);
+  assert.equal(n({ wordFadeWidth: 2 }).wordFadeWidth, 1);
+  assert.equal(n({ videoQuality: 9 }).videoQuality, 4);
+  assert.equal(n({ videoQuality: 0 }).videoQuality, 1);
+  assert.equal(n({ videoQuality: 2.4 }).videoQuality, 2);
+  assert.equal(n({ fontScale: Number.NaN }).fontScale, 1);
+  assert.equal(n({ wordFadeWidth: Number.POSITIVE_INFINITY }).wordFadeWidth, 0.05);
+
+  const amll = normalizeLyricSkinSettings(config.LYRIC_SKIN_AMLL_DEFAULTS, {
+    alignPosition: 2,
+  });
+  assert.equal(amll.alignPosition, 1);
+  assert.equal(
+    normalizeLyricSkinSettings(config.LYRIC_SKIN_AMLL_DEFAULTS, { alignPosition: -1 })
+      .alignPosition,
+    0,
+  );
+});
+
+test('颜色校验过滤脏值并保留旧版 __cover__ 哨兵', () => {
+  const coverDefaults = config.LYRIC_SKIN_COVER_DEFAULTS;
+  const normalized = normalizeLyricSkinSettings(coverDefaults, {
+    playedColor: ' #AbC ',
+    unplayedColor: 'rgb(10 20 30 / 50%)',
+    secondaryTextColor: 'rgba(1, 2, 3, 0.5)',
+    secondaryUseCoverColor: false,
+  });
+  assert.equal(normalized.playedColor, '#AbC');
+  assert.equal(normalized.unplayedColor, 'rgb(10 20 30 / 50%)');
+  assert.equal(normalized.secondaryTextColor, 'rgba(1, 2, 3, 0.5)');
+
+  for (const color of ['#123', '#1234', '#123456', '#12345678', 'hsl(120 50% 50%)']) {
+    assert.equal(
+      normalizeLyricSkinSettings(coverDefaults, { playedColor: color }).playedColor,
+      color,
+    );
+  }
+  for (const bad of ['red', 'javascript:alert(1)', '#12', 'rgb(', 123]) {
+    assert.equal(
+      normalizeLyricSkinSettings(coverDefaults, { playedColor: bad }).playedColor,
+      '',
+      `非法颜色 ${String(bad)} 应回退为空（跟随全局）`,
+    );
+  }
+
+  // played/unplayed 的 __cover__ 是现有持久化哨兵，必须原样保留
+  const legacyPlayed = normalizeLyricSkinSettings(coverDefaults, {
+    playedColor: '__cover__',
+    unplayedColor: '__cover__',
+  });
+  assert.equal(legacyPlayed.playedColor, '__cover__');
+  assert.equal(legacyPlayed.unplayedColor, '__cover__');
+
+  // 旧版 secondaryTextColor='__cover__' 迁移为封面取色开关 + 空颜色
+  const migrated = normalizeLyricSkinSettings(coverDefaults, {
+    secondaryTextColor: '__cover__',
+  });
+  assert.equal(migrated.secondaryTextColor, '');
+  assert.equal(migrated.secondaryUseCoverColor, true);
+
+  // 封面取色开关优先于显式颜色（对齐 Next）
+  const coverPriority = normalizeLyricSkinSettings(coverDefaults, {
+    secondaryTextColor: '#ff0000',
+    secondaryUseCoverColor: true,
+  });
+  assert.equal(coverPriority.secondaryTextColor, '');
+  assert.equal(coverPriority.secondaryUseCoverColor, true);
+});
+
+test('仅保留 defaults 声明字段且布尔字段不接受错误类型', () => {
+  const normalized = normalizeLyricSkinSettings(config.LYRIC_SKIN_KTV_DEFAULTS, {
+    videoFit: 'yes',
+    highRefreshRate: 1,
+    secondaryUseCoverColor: 'true',
+    unknownKey: 123,
+  });
+  assert.equal(normalized.videoFit, false);
+  assert.equal(normalized.highRefreshRate, false);
+  assert.equal(normalized.secondaryUseCoverColor, false);
+  assert.equal('unknownKey' in normalized, false);
+});
+
+test('副行颜色解析遵循封面取色优先与旧版哨兵兼容', () => {
+  const fallback = 'rgba(255,255,255,0.3)';
+  assert.equal(
+    config.resolveLyricSkinSecondaryColor(
+      { secondaryTextColor: '__cover__', secondaryUseCoverColor: false },
+      fallback,
+    ),
+    'dark:#123456',
+  );
+  assert.equal(
+    config.resolveLyricSkinSecondaryColor(
+      { secondaryTextColor: '#ff0000', secondaryUseCoverColor: true },
+      fallback,
+    ),
+    'dark:#123456',
+  );
+  assert.equal(
+    config.resolveLyricSkinSecondaryColor(
+      { secondaryTextColor: '#ff0000', secondaryUseCoverColor: false },
+      fallback,
+    ),
+    '#ff0000',
+  );
+  assert.equal(
+    config.resolveLyricSkinSecondaryColor(
+      { secondaryTextColor: '', secondaryUseCoverColor: false },
+      fallback,
+    ),
+    fallback,
+  );
+  assert.equal(
+    config.hasCustomLyricSkinSecondaryColor({
+      secondaryTextColor: '',
+      secondaryUseCoverColor: false,
+    }),
+    false,
+  );
+  assert.equal(
+    config.hasCustomLyricSkinSecondaryColor({
+      secondaryTextColor: '',
+      secondaryUseCoverColor: true,
+    }),
+    true,
+  );
+});
+
+test('useLyricSkin 持久化剔除默认值并兼容旧 __cover__ 配置读写', () => {
+  const useLyricSkin = loadUseLyricSkin();
+  const handle = useLyricSkin('host:cover', config.LYRIC_SKIN_COVER_DEFAULTS);
+
+  handle.patch({ lineSpacingScale: 1.5, secondarySpacingScale: 1.5 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
+    lineSpacingScale: 1.5,
+    secondarySpacingScale: 1.5,
+  });
+
+  handle.patch({ lineSpacingScale: 1 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
+    secondarySpacingScale: 1.5,
+  });
+  handle.patch({ secondarySpacingScale: 1 });
+  assert.equal(settingStore.lyricsPageSkinConfigs['host:cover'], undefined);
+
+  handle.patch({ fontScale: 9 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], { fontScale: 1.4 });
+  handle.reset();
+
+  handle.patch({ playedColor: '__cover__' });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], { playedColor: '__cover__' });
+  handle.reset();
+
+  handle.patch({ secondaryTextColor: '__cover__' });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
+    secondaryUseCoverColor: true,
+  });
+  assert.equal(handle.settings.value.secondaryTextColor, '');
+  assert.equal(handle.settings.value.secondaryUseCoverColor, true);
+  handle.reset();
+
+  // 旧存储直接读取时同样完成迁移
+  settingStore.lyricsPageSkinConfigs = {
+    'host:cover': { secondaryTextColor: '__cover__', lineSpacingScale: 9 },
+  };
+  const legacy = useLyricSkin('host:cover', config.LYRIC_SKIN_COVER_DEFAULTS);
+  assert.equal(legacy.settings.value.secondaryTextColor, '');
+  assert.equal(legacy.settings.value.secondaryUseCoverColor, true);
+  assert.equal(legacy.settings.value.lineSpacingScale, 2);
+  settingStore.lyricsPageSkinConfigs = {};
+
+  // 局部文本样式默认值读写时保留同皮肤的其它字段（封面动态封面、写真轮播等）
+  settingStore.lyricsPageSkinConfigs = {
+    'host:cover': { dynamicAlbumCover: true, fontScale: 1.2 },
+  };
+  const textStyles = useLyricSkin('host:cover', config.LYRIC_TEXT_STYLE_DEFAULTS);
+  assert.equal(textStyles.settings.value.dynamicAlbumCover, true);
+  textStyles.patch({ lineSpacingScale: 1.5 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
+    dynamicAlbumCover: true,
+    fontScale: 1.2,
+    lineSpacingScale: 1.5,
+  });
+  textStyles.patch({ ...config.LYRIC_TEXT_STYLE_DEFAULTS });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
+    dynamicAlbumCover: true,
+  });
+  settingStore.lyricsPageSkinConfigs = {};
+});
+
+test('KTV 校验保持清晰度与字号范围', () => {
+  assert.equal(config.validateKtvSettings({ videoQuality: 2, fontScale: 1 }).errors, undefined);
+  assert.ok(config.validateKtvSettings({ videoQuality: 5, fontScale: 1 }).errors?.length);
+  assert.ok(config.validateKtvSettings({ videoQuality: 2, fontScale: 1.5 }).errors?.length);
+});
