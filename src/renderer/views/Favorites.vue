@@ -1168,35 +1168,52 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                   >
                     <TabsTrigger value="songs">
                       <span class="badge-label"
-                        >歌曲 <Badge :count="classificationSongs.length"
-                      /></span>
+                        >歌曲
+                        <span class="count-slot"
+                          ><Badge :count="classificationSongs.length"
+                        /></span>
+                      </span>
                     </TabsTrigger>
                     <TabsTrigger value="singers">
                       <span class="badge-label"
                         >歌手
-                        <Badge v-if="followedSingers.length > 0" :count="followedSingers.length"
-                      /></span>
+                        <span class="count-slot"
+                          ><Badge
+                            v-if="followedSingers.length > 0"
+                            :count="followedSingers.length" /></span
+                      ></span>
                     </TabsTrigger>
                     <TabsTrigger value="users">
                       <span class="badge-label"
-                        >用户 <Badge v-if="followedUsers.length > 0" :count="followedUsers.length"
-                      /></span>
+                        >用户
+                        <span class="count-slot"
+                          ><Badge
+                            v-if="followedUsers.length > 0"
+                            :count="followedUsers.length" /></span
+                      ></span>
                     </TabsTrigger>
                     <TabsTrigger value="albums">
                       <span class="badge-label"
-                        >专辑 <Badge v-if="musicAlbums.length > 0" :count="musicAlbums.length"
-                      /></span>
+                        >专辑
+                        <span class="count-slot"
+                          ><Badge v-if="musicAlbums.length > 0" :count="musicAlbums.length" /></span
+                      ></span>
                     </TabsTrigger>
                     <TabsTrigger value="audiobooks">
                       <span class="badge-label"
                         >有声
-                        <Badge v-if="audiobookAlbums.length > 0" :count="audiobookAlbums.length"
-                      /></span>
+                        <span class="count-slot"
+                          ><Badge
+                            v-if="audiobookAlbums.length > 0"
+                            :count="audiobookAlbums.length" /></span
+                      ></span>
                     </TabsTrigger>
                     <TabsTrigger value="videos">
                       <span class="badge-label"
-                        >视频 <Badge v-if="videosTotal > 0" :count="videosTotal"
-                      /></span>
+                        >视频
+                        <span class="count-slot"
+                          ><Badge v-if="videosTotal > 0" :count="videosTotal" /></span
+                      ></span>
                     </TabsTrigger>
                   </TabsList>
 
