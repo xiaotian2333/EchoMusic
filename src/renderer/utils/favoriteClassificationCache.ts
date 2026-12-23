@@ -35,9 +35,21 @@ export interface ClassificationCacheStorage {
   write(scope: number, entries: readonly ClassificationCacheEntry[]): Promise<void>;
 }
 
+// 复用单例数据库连接，避免高频批次写入反复 open/close；版本变更或连接关闭时清理缓存引用。
+let cachedDb: IDBDatabase | null = null;
+let openingDb: Promise<IDBDatabase | null> | null = null;
+// 批次写入串行排队，避免并发 readwrite 事务相互阻塞或乱序覆盖。
+let writeQueue: Promise<void> = Promise.resolve();
+
+const forgetDatabase = (db: IDBDatabase) => {
+  if (cachedDb === db) cachedDb = null;
+};
+
 const openDatabase = (): Promise<IDBDatabase | null> => {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (cachedDb) return Promise.resolve(cachedDb);
+  if (openingDb) return openingDb;
+  const pendingOpen = new Promise<IDBDatabase | null>((resolve) => {
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
@@ -48,13 +60,26 @@ const openDatabase = (): Promise<IDBDatabase | null> => {
           store.createIndex('expires', 'expires', { unique: false });
         }
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const db = request.result;
+        cachedDb = db;
+        db.onversionchange = () => {
+          forgetDatabase(db);
+          db.close();
+        };
+        db.onclose = () => forgetDatabase(db);
+        resolve(db);
+      };
       request.onerror = () => resolve(null);
       request.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
+  }).finally(() => {
+    if (openingDb === pendingOpen) openingDb = null;
   });
+  openingDb = pendingOpen;
+  return pendingOpen;
 };
 
 const estimateJsonBytes = (value: Record<string, unknown>): number => {
@@ -128,53 +153,60 @@ export const indexedDbClassificationCache: ClassificationCacheStorage = {
           }
 
           tx.oncomplete = () => resolve(results);
-          tx.onerror = () => resolve(results);
-          tx.onabort = () => resolve(results);
+          tx.onerror = () => {
+            forgetDatabase(db);
+            resolve(results);
+          };
+          tx.onabort = () => {
+            forgetDatabase(db);
+            resolve(results);
+          };
         } catch {
+          forgetDatabase(db);
           resolve([]);
         }
       });
-    } finally {
-      db.close();
+    } catch {
+      forgetDatabase(db);
+      return [];
     }
   },
 
-  async write(scope: number, entries: readonly ClassificationCacheEntry[]): Promise<void> {
-    if (entries.length === 0) return;
-    const db = await openDatabase();
-    if (!db) return;
-    const now = Date.now();
-    const maxBytes = scope ? ACCOUNT_MAX_BYTES : PUBLIC_MAX_BYTES;
-    const validEntries = entries.filter(
-      (entry) =>
-        entry.key &&
-        entry.expires > now &&
-        entry.data &&
-        typeof entry.data === 'object' &&
-        estimateJsonBytes(entry.data) <= maxBytes,
-    );
-    if (validEntries.length === 0) {
-      db.close();
-      return;
-    }
+  write(scope: number, entries: readonly ClassificationCacheEntry[]): Promise<void> {
+    const task = writeQueue.then(() => writeEntriesNow(scope, entries));
+    writeQueue = task.catch(() => {});
+    return task;
+  },
+};
 
-    try {
-      await new Promise<void>((resolve) => {
-        try {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          const expiresIndex = store.index('expires');
+const writeEntriesNow = async (
+  scope: number,
+  entries: readonly ClassificationCacheEntry[],
+): Promise<void> => {
+  if (entries.length === 0) return;
+  const db = await openDatabase();
+  if (!db) return;
+  const now = Date.now();
+  const maxBytes = scope ? ACCOUNT_MAX_BYTES : PUBLIC_MAX_BYTES;
+  const validEntries = entries.filter(
+    (entry) =>
+      entry.key &&
+      entry.expires > now &&
+      entry.data &&
+      typeof entry.data === 'object' &&
+      estimateJsonBytes(entry.data) <= maxBytes,
+  );
+  if (validEntries.length === 0) return;
 
-          // 清理已过期记录
-          const expiredCursor = expiresIndex.openKeyCursor(IDBKeyRange.upperBound(now));
-          expiredCursor.onsuccess = () => {
-            const cursor = expiredCursor.result;
-            if (!cursor) return;
-            store.delete(cursor.primaryKey);
-            cursor.continue();
-          };
+  try {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const expiresIndex = store.index('expires');
 
-          // 写入新记录
+        const writeAndPrune = () => {
+          // 过期记录清理完毕后再写入新记录
           for (const entry of validEntries) {
             const record: StoredCacheRecord = {
               scope,
@@ -199,18 +231,38 @@ export const indexedDbClassificationCache: ClassificationCacheStorage = {
               cursor.continue();
             };
           };
+        };
 
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        } catch {
+        // 游标的 delete/continue 在 onsuccess 中异步追加进事务队列；
+        // 必须等过期游标遍历结束（cursor 为空）后再执行写入与 count，否则未删完的过期记录会被计入超限数。
+        const expiredCursor = expiresIndex.openKeyCursor(IDBKeyRange.upperBound(now));
+        expiredCursor.onsuccess = () => {
+          const cursor = expiredCursor.result;
+          if (!cursor) {
+            writeAndPrune();
+            return;
+          }
+          store.delete(cursor.primaryKey);
+          cursor.continue();
+        };
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => {
+          forgetDatabase(db);
           resolve();
-        }
-      });
-    } finally {
-      db.close();
-    }
-  },
+        };
+        tx.onabort = () => {
+          forgetDatabase(db);
+          resolve();
+        };
+      } catch {
+        forgetDatabase(db);
+        resolve();
+      }
+    });
+  } catch {
+    forgetDatabase(db);
+  }
 };
 
 /**

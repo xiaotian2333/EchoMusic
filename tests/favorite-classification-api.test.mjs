@@ -526,7 +526,7 @@ test('真实上游到渲染桥 extend 清洗字段，保留响应大整数字符
         year: 0,
         genre: '0',
         attributes: '0',
-        bpm: 0,
+        bpm: 1.5,
         artists: [{ id: '', name: '' }],
         status: 0,
       },
@@ -586,6 +586,7 @@ test('渲染 extend 拒绝空或超过 50 个 ID，不借助上游分批发布�
 for (const [label, _url, method, args, data] of rendererCases) {
   for (const [failure, extra] of [
     ['status=1 但 errcode 非零', { status: 1, errcode: 20017, errmsg: '业务拒绝' }],
+    ['status=1 但 errcode 为负数', { status: 1, errcode: -1, errmsg: '业务拒绝' }],
     [
       'status=1 但 error_code 非零',
       { status: 1, errcode: undefined, error_code: 20017, msg: '业务拒绝' },
@@ -778,6 +779,32 @@ test('渲染歌曲中途取消不再发后续分页请求，不发布已成功�
   assert.equal(requests.length, 2);
   for (const [, options] of requests) assert.equal(options.signal, controller.signal);
   assert.equal(published, undefined);
+});
+
+test('渲染负数 downgrade 与负数单曲 __status 不折叠为成功，BPM 支持小数', async () => {
+  const { api: versionApi } = bridge(async () => ({
+    status: 200,
+    body: { status: 1, errcode: 0, data: { downgrade: -1, list: [] } },
+  }));
+  await assert.rejects(versionApi.getFavoriteClassificationVersion(0), /暂不可用/);
+
+  const { api: extendApi } = bridge(async () => ({
+    status: 200,
+    body: {
+      status: 1,
+      errcode: 0,
+      data: [
+        {
+          base: { album_audio_id: '11', publish_date: '2000-01-01' },
+          extra: { bpm: '128.5' },
+          __status: -1,
+        },
+      ],
+    },
+  }));
+  const extended = await extendApi.getFavoriteAudioExtend(['11']);
+  assert.equal(extended.items[0].status, -1);
+  assert.equal(extended.items[0].bpm, 128.5);
 });
 
 test('extractClassificationErrorMessage 读取错误体、普通异常和兜底，不暴露空泛 HTTP 错误', () => {

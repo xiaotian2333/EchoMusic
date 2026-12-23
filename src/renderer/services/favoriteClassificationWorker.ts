@@ -5,8 +5,16 @@ import type {
   ClassificationResult,
 } from '@/utils/favoriteClassificationRules';
 
+type ClassifyTask = (
+  source: readonly Song[],
+  definition: ClassificationDefinitionData,
+  facts: ReadonlyMap<string, ClassificationFactEntry>,
+  selectedKey: string,
+  nowSeconds?: number,
+) => Promise<ClassificationResult> | ClassificationResult;
+
 /** 单 Worker 串行整理，结果由控制器再校验账号与快照代次。 */
-export const createFavoriteClassificationWorker = () => {
+export const createFavoriteClassificationWorker = (fallback?: ClassifyTask) => {
   let worker: Worker | undefined;
   let sequence = 0;
   const pending = new Map<
@@ -14,6 +22,7 @@ export const createFavoriteClassificationWorker = () => {
     {
       resolve: (result: ClassificationResult) => void;
       reject: (error: Error) => void;
+      fallbackRun: (() => Promise<ClassificationResult>) | null;
     }
   >();
 
@@ -24,6 +33,21 @@ export const createFavoriteClassificationWorker = () => {
     pending.clear();
   };
 
+  // Worker 加载/运行异常（区别于主动取消）：销毁故障实例，优先降级主线程同步整理
+  const handleWorkerFailure = () => {
+    worker?.terminate();
+    worker = undefined;
+    const tasks = Array.from(pending.values());
+    pending.clear();
+    for (const task of tasks) {
+      if (task.fallbackRun) {
+        task.fallbackRun().then(task.resolve, task.reject);
+      } else {
+        task.reject(new Error('智能分类后台服务异常，请重试'));
+      }
+    }
+  };
+
   const classify = (
     source: readonly Song[],
     definition: ClassificationDefinitionData,
@@ -32,6 +56,10 @@ export const createFavoriteClassificationWorker = () => {
     nowSeconds = Math.floor(Date.now() / 1000),
   ): Promise<ClassificationResult> =>
     new Promise((resolve, reject) => {
+      let taskId: number | undefined;
+      const fallbackRun = fallback
+        ? () => Promise.resolve(fallback(source, definition, facts, selectedKey, nowSeconds))
+        : null;
       try {
         if (!worker) {
           worker = new Worker(new URL('./favoriteClassification.worker.ts', import.meta.url), {
@@ -50,11 +78,13 @@ export const createFavoriteClassificationWorker = () => {
             if (event.data.result) task.resolve(event.data.result);
             else task.reject(new Error(event.data.error || '智能分类整理失败'));
           };
-          worker.onerror = () => dispose();
+          worker.onerror = () => handleWorkerFailure();
         }
         const id = ++sequence;
-        pending.set(id, { resolve, reject });
+        taskId = id;
+        pending.set(id, { resolve, reject, fallbackRun });
         // 歌曲可能来自 Vue 代理；只复制分类所需身份与收藏时间，避免跨线程克隆播放资源。
+        // facts 为纯 POJO 映射，直接交由 postMessage 结构化克隆，不做主线程全量 JSON 深拷贝。
         worker.postMessage({
           id,
           source: source.map((song) => ({
@@ -63,16 +93,21 @@ export const createFavoriteClassificationWorker = () => {
             mixSongId: song.mixSongId,
             collectTime: song.collectTime,
           })),
-          definition: JSON.parse(JSON.stringify(definition)),
-          facts: new Map(
-            Array.from(facts, ([key, value]) => [key, JSON.parse(JSON.stringify(value))]),
-          ),
+          definition,
+          facts,
           selectedKey,
           nowSeconds,
         });
       } catch (error) {
-        pending.delete(sequence);
-        reject(error instanceof Error ? error : new Error('智能分类整理失败'));
+        if (taskId !== undefined) pending.delete(taskId);
+        // 构造 Worker 失败时回退主线程；postMessage 失败则同时释放故障连接
+        worker?.terminate();
+        worker = undefined;
+        if (fallbackRun) {
+          fallbackRun().then(resolve, reject);
+        } else {
+          reject(error instanceof Error ? error : new Error('智能分类后台服务异常，请重试'));
+        }
       }
     });
 

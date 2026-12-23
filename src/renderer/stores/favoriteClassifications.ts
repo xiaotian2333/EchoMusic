@@ -36,6 +36,7 @@ const MAX_FACT_CACHE_SIZE = 12000;
 const MAX_SERVER_CACHE_SIZE = 32;
 const FACT_BATCH_SIZE = 50;
 const MAX_FACT_ATTEMPTS = 3;
+const MAX_CONSECUTIVE_BATCH_FAILURES = 3;
 const MAX_COVER_CONCURRENCY = 3;
 const MAX_SYNC_SECONDS = 86400;
 
@@ -230,6 +231,7 @@ export const createFavoriteClassificationsController = (deps: FavoriteClassifica
   let activeFacts = new Map<string, ClassificationFactEntry>();
   let missingIds: string[] = [];
   let currentBatch: string[] = [];
+  let consecutiveBatchFailures = 0;
   const attempts = new Map<string, number>();
   let positions = new Map<string, number>();
   let cards = new Map<string, ClassificationCard>();
@@ -283,6 +285,7 @@ export const createFavoriteClassificationsController = (deps: FavoriteClassifica
     snapshotChanged = false;
     missingIds = [];
     currentBatch = [];
+    consecutiveBatchFailures = 0;
     activeFacts = new Map();
     error.value = '';
     syncProgressState();
@@ -405,6 +408,7 @@ export const createFavoriteClassificationsController = (deps: FavoriteClassifica
         const response = await deps.api.getExtend(currentBatch, backgroundAbort?.signal);
         if (token !== workGen || session !== sessionGen) return;
         requestInFlight = false;
+        consecutiveBatchFailures = 0;
 
         const batchSet = new Set(currentBatch);
         const now = getNow();
@@ -449,12 +453,18 @@ export const createFavoriteClassificationsController = (deps: FavoriteClassifica
       } catch (err) {
         if (token !== workGen || session !== sessionGen) return;
         requestInFlight = false;
+        consecutiveBatchFailures += 1;
         error.value = extractClassificationErrorMessage(err, '部分歌曲的分类信息加载失败');
         for (const id of currentBatch) {
           attempts.set(id, (attempts.get(id) ?? 0) + 1);
         }
         currentBatch = [];
         syncProgressState();
+        // 网络不可达等整批连续失败时及时熔断，避免离线环境继续刷完数十上百个必败批次
+        if (consecutiveBatchFailures >= MAX_CONSECUTIVE_BATCH_FAILURES) {
+          void rebuild(token, session);
+          return;
+        }
         void nextBatch(token, session);
         return;
       }
@@ -562,8 +572,9 @@ export const createFavoriteClassificationsController = (deps: FavoriteClassifica
 
       const loadedAt = getNow();
       for (const entry of entries) {
-        const ttl = entry.expires - loadedAt;
-        if (ttl <= 0 || ttl > FACT_LIFETIME_MS) continue;
+        // 系统时钟轻微回拨（NTP 校准）会导致 ttl 略超生命周期，钳制上限而非整批丢弃
+        const ttl = Math.min(entry.expires - loadedAt, FACT_LIFETIME_MS);
+        if (!Number.isFinite(ttl) || ttl <= 0) continue;
         if (entry.key === 'definitions') {
           if (definition === null) {
             const data = { ...(entry.data as ClassificationDefinitionData) };
@@ -638,6 +649,7 @@ export const createFavoriteClassificationsController = (deps: FavoriteClassifica
   };
 
   const open = () => {
+    if (!started) start();
     if (!started) return;
     dialogOpen = true;
     if (!organizing.value && definition !== null && getNow() >= syncUntil) {
@@ -934,7 +946,7 @@ export const useFavoriteClassificationsStore = defineStore('favoriteClassificati
     return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
   };
 
-  const worker = createFavoriteClassificationWorker();
+  const worker = createFavoriteClassificationWorker((...args) => classifyFavorites(...args));
   const controller = createFavoriteClassificationsController({
     classify: worker.classify,
     disposeWorker: worker.dispose,
@@ -951,7 +963,16 @@ export const useFavoriteClassificationsStore = defineStore('favoriteClassificati
       isLoaded: () => playlistStore.favoritesLoaded,
       isLoading: () => playlistStore.favoritesLoading,
       refreshFavorites: () => {
-        void playlistStore.fetchLikedPlaylistSongs(true);
+        // 与 Favorites.vue 刷新顺序一致：喜爱歌单未就绪时先拉歌单列表（内部会补拉喜爱歌曲），
+        // 避免直接调 fetchLikedPlaylistSongs 命中空歌单分支把 favoritesLoaded 错置为 true 并清空收藏。
+        void (async () => {
+          if (!playlistStore.likedPlaylistQueryId && !playlistStore.likedPlaylistListId) {
+            await playlistStore.fetchUserPlaylists();
+            return;
+          }
+          if (!playlistStore.likedPlaylistListId) return;
+          await playlistStore.fetchLikedPlaylistSongs(true);
+        })().catch(() => {});
       },
     },
   });

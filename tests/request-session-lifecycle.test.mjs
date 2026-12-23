@@ -236,6 +236,29 @@ test('normal verification retries once with the same params/body/auth and all AP
   assert.deepEqual(api.calls.at(-1).data, { name: 'draft' });
 });
 
+test('外部 signal 取消时风控验证子请求通过 api:cancel 中止且不重试原请求', async () => {
+  let releaseVerifyInfo;
+  const verifyInfoGate = new Promise((resolve) => {
+    releaseVerifyInfo = () => resolve(ok({ status: 1, data: { v_type: 23 } }));
+  });
+  const api = setup(({ url }) =>
+    url === '/write' ? challenge() : url === '/get/verify/info' ? verifyInfoGate : ok(),
+  );
+  const controller = new AbortController();
+  const pending = api.request.get('/write', { signal: controller.signal });
+  const rejected = assert.rejects(bounded(pending));
+  await flush();
+  const subRequest = api.calls.find((call) => call.url === '/get/verify/info');
+  assert.ok(subRequest?.requestId, '验证子请求应分配独立 requestId');
+  controller.abort();
+  await rejected;
+  await flush();
+  assert.ok(api.cancellations.includes(subRequest.requestId));
+  releaseVerifyInfo();
+  await flush();
+  assert.equal(api.calls.filter((call) => call.url === '/write').length, 1);
+});
+
 for (const change of ['token', 'revision', 'logout']) {
   test(`${change} during verification cancels the old challenge without retrying under the new account`, async () => {
     const api = setup(({ url }) =>

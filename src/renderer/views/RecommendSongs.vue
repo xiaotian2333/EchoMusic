@@ -100,6 +100,9 @@ const dailyMoreLoading = computed(() => dailyMoreState.value === 'loading');
 const dailyMoreDisabled = computed(
   () => dailyMoreState.value !== 'idle' && dailyMoreState.value !== 'error',
 );
+const dailyMoreButtonLabel = computed(() =>
+  dailyMoreState.value === 'ready' ? '已追加' : 'VIP +30',
+);
 
 const historyOptions = computed(() => {
   const options: Array<{ label: string; value: string; disabled?: boolean }> = [
@@ -213,10 +216,14 @@ const assertApiSuccess = (res: unknown, fallback: string) => {
   if (!isRecord(res) || res.status === undefined || Number(res.status) === 1) return;
   const upstreamMessage =
     (typeof res.error_msg === 'string' && res.error_msg.trim()) ||
+    (typeof res.error === 'string' && res.error.trim()) ||
+    (typeof res.errmsg === 'string' && res.errmsg.trim()) ||
     (typeof res.msg === 'string' && res.msg.trim()) ||
     '';
   throw new Error(upstreamMessage || fallback);
 };
+
+const songIdentityOf = (song: Song): string => String(song.id || song.mixSongId || '').trim();
 
 // 上游 date 为 YYYYMMDD，日历校验后转为 YYYY-MM-DD
 const formatHistoryDate = (value: unknown): string => {
@@ -305,8 +312,22 @@ const loadDailyMore = async () => {
     if (rows.length === 0) {
       toastStore.info('今天暂无更多 VIP 推荐');
     } else {
+      // 追加前按歌曲 ID 去重，避免上游交集导致列表重复 key 与重复队列
+      const existingIds = new Set(todaySongs.value.map(songIdentityOf).filter(Boolean));
+      const appended = rows.filter((row) => {
+        const id = songIdentityOf(row);
+        if (!id) return true;
+        if (existingIds.has(id)) return false;
+        existingIds.add(id);
+        return true;
+      });
       // 追加到当天列表，不改写当天日期、副标题或基础快照状态
-      todaySongs.value = [...todaySongs.value, ...rows];
+      todaySongs.value = [...todaySongs.value, ...appended];
+      if (appended.length > 0) {
+        toastStore.success(`已追加 ${appended.length} 首 VIP 推荐`);
+      } else {
+        toastStore.info('推荐歌曲已在列表中');
+      }
     }
     dailyMoreState.value = 'ready';
   } catch (error) {
@@ -502,7 +523,7 @@ watchUserSession(
               :disabled="dailyMoreDisabled"
               @click="loadDailyMore"
             >
-              VIP +30
+              {{ dailyMoreButtonLabel }}
             </Button>
             <Select
               class="w-[140px] shrink-0"
@@ -536,6 +557,17 @@ watchUserSession(
             class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
           >
             <Icon :icon="iconList" width="18" height="18" />
+          </Button>
+          <Button
+            v-if="offerDailyMore"
+            variant="soft-primary"
+            size="compact"
+            aria-label="加载 VIP 额外 30 首每日推荐"
+            :loading="dailyMoreLoading"
+            :disabled="dailyMoreDisabled"
+            @click="loadDailyMore"
+          >
+            {{ dailyMoreButtonLabel }}
           </Button>
           <Select
             class="w-[120px] shrink-0"

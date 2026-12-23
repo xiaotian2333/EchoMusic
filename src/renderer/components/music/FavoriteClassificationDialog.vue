@@ -15,6 +15,8 @@ const emit = defineEmits<{ 'update:open': [value: boolean] }>();
 const categories = useFavoriteClassificationsStore();
 const { width: windowWidth, height: windowHeight } = useWindowSize();
 const scrollbar = ref<InstanceType<typeof Scrollbar> | null>(null);
+const bodyElement = ref<HTMLElement | null>(null);
+const dialogContentElement = ref<HTMLElement | null>(null);
 const scroller = computed(() => scrollbar.value?.wrapRef ?? null);
 const errorElement = ref<HTMLElement | null>(null);
 const errorHeight = ref(0);
@@ -53,8 +55,29 @@ const layout = computed(() => {
   return { rows, height: Math.max(0, top - rowGap) };
 });
 
-// 标题、页脚和内边距固定占位；错误区与卡片共存，但不挤出窗口边界。
-const bodyHeightLimit = computed(() => Math.max(0, Math.min(640, windowHeight.value - 96) - 154));
+// 实测标题、页脚与容器内边距占位，替代硬编码像素；错误区与卡片共存但不挤出窗口边界。
+const chromeHeight = ref(0);
+const measureChrome = () => {
+  const body = bodyElement.value;
+  const dialogBody = body?.parentElement;
+  const content = dialogContentElement.value ?? dialogBody?.parentElement ?? null;
+  if (!dialogBody || !content) return;
+  dialogContentElement.value = content;
+  const header = content.querySelector<HTMLElement>('.dialog-header');
+  const footer = content.querySelector<HTMLElement>('.dialog-footer');
+  const contentStyle = window.getComputedStyle(content);
+  const bodyStyle = window.getComputedStyle(dialogBody);
+  chromeHeight.value =
+    (header?.offsetHeight ?? 0) +
+    (footer?.offsetHeight ?? 0) +
+    (Number.parseFloat(contentStyle.paddingTop) || 0) +
+    (Number.parseFloat(contentStyle.paddingBottom) || 0) +
+    (Number.parseFloat(bodyStyle.marginTop) || 0) +
+    (Number.parseFloat(bodyStyle.marginBottom) || 0);
+};
+const bodyHeightLimit = computed(() =>
+  Math.max(0, Math.min(640, windowHeight.value - 96) - chromeHeight.value),
+);
 const listHeightLimit = computed(() => Math.max(0, bodyHeightLimit.value - errorHeight.value));
 const listHeight = computed(() =>
   categories.organizing
@@ -113,6 +136,18 @@ useResizeObserver(scroller, () => {
   updateViewport();
   positionOnOpen();
 });
+useResizeObserver(dialogContentElement, () => measureChrome());
+watch(
+  bodyElement,
+  () => {
+    void nextTick(() => {
+      measureChrome();
+      updateViewport();
+      positionOnOpen();
+    });
+  },
+  { immediate: true, flush: 'post' },
+);
 useResizeObserver(errorElement, () => {
   errorHeight.value = errorElement.value?.offsetHeight ?? 0;
 });
@@ -140,7 +175,10 @@ watch(
       positioned.value = false;
       scrollTop.value = 0;
       categories.open();
-      void nextTick(positionOnOpen);
+      void nextTick(() => {
+        measureChrome();
+        positionOnOpen();
+      });
     } else {
       categories.close();
     }
@@ -238,7 +276,11 @@ onBeforeUnmount(() => categories.close());
       </div>
     </template>
 
-    <div class="classification-body" :style="{ maxHeight: `${bodyHeightLimit}px` }">
+    <div
+      ref="bodyElement"
+      class="classification-body"
+      :style="{ maxHeight: `${bodyHeightLimit}px` }"
+    >
       <div v-if="categories.error" ref="errorElement" class="classification-error" role="status">
         <span class="classification-error-message">{{ categories.error }}</span>
         <Button
@@ -374,6 +416,13 @@ onBeforeUnmount(() => categories.close());
 </template>
 
 <style scoped>
+:deep(.favorite-classification-body) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .classification-body {
   display: flex;
   flex-direction: column;

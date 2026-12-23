@@ -565,11 +565,12 @@ const fetchData = async () => {
         loadingSongs.value = false;
       });
 
-  // 请求成功但没有可用专辑信息时，才把详情记为已下架/暂不可用；请求失败仍走通用错误态
-  const markUnavailableIfSuccessful = (res: unknown) => {
-    if (!isRecord(res)) return;
-    if ('status' in res && Number(res.status) !== 1) return;
-    albumDetailError.value = ALBUM_UNAVAILABLE_MESSAGE;
+  // 仅当旧接口明确成功（status=1 且无非零错误码）但无可用详情时，才记为已下架/暂不可用；
+  // 新版空壳只触发回退，网络失败或业务失败一律保留通用错误态。
+  const isSuccessfulEmptyDetail = (res: unknown) => {
+    if (!isRecord(res) || Number(res.status) !== 1) return false;
+    const code = res.errcode ?? res.error_code;
+    return code === undefined || code === null || Number(code) === 0;
   };
 
   // 1. 新版聚合接口优先：一次请求同时返回专辑详情、动态封面与首页歌曲
@@ -588,11 +589,7 @@ const fetchData = async () => {
         };
         albumDynamicCover.value = mapAlbumInfoDynamicCover(parsed.albumRaw, String(meta.id));
         loading.value = false;
-      } else {
-        markUnavailableIfSuccessful(res);
       }
-    } else {
-      markUnavailableIfSuccessful(res);
     }
   } catch (e) {
     if (!isCurrent()) return;
@@ -644,7 +641,9 @@ const fetchData = async () => {
       const detailRaw = extractFirstObject(detailRes);
       const meta = applyAlbumDetail(detailRaw);
       if (!meta) {
-        markUnavailableIfSuccessful(detailRes);
+        if (isSuccessfulEmptyDetail(detailRes)) {
+          albumDetailError.value = ALBUM_UNAVAILABLE_MESSAGE;
+        }
         return;
       }
       // 旧详情接口不返回动态封面，交回 DynamicAlbumCover 由封面服务兜底

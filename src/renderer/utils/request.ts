@@ -388,13 +388,15 @@ const ipcRequest = async (
           verifyChallenge,
           (verifyUrl, verifyParams) => {
             requireCurrentSession();
-            return ipcRequest(
+            // 透传验证控制器 signal 走可取消链路，使外层 abort 能通过 api:cancel 中止已发出的验证子请求
+            return sendCancelableRequest(
               'GET',
               verifyUrl,
               {
                 params: verifyParams,
                 skipKugouVerification: true,
                 skipUserAuth: config?.skipUserAuth,
+                signal: controller.signal,
               },
               { origin, isCurrentSession },
             );
@@ -457,9 +459,10 @@ const sendCancelableRequest = (
   method: string,
   url: string,
   config?: RequestConfig,
+  options?: InternalRequestOptions,
 ): Promise<any> => {
   const signal = config?.signal;
-  if (!signal) return ipcRequest(method, url, config);
+  if (!signal) return ipcRequest(method, url, config, options);
   if (signal.aborted) return Promise.reject(createCanceledRequestError());
   const requestId = `host-request-${Date.now().toString(36)}-${++cancelableRequestSequence}`;
   return new Promise((resolve, reject) => {
@@ -468,7 +471,7 @@ const sendCancelableRequest = (
       reject(createCanceledRequestError());
     };
     signal.addEventListener('abort', abort, { once: true });
-    ipcRequest(method, url, { ...config, requestId }).then(
+    ipcRequest(method, url, { ...config, requestId }, options).then(
       (value) => {
         signal.removeEventListener('abort', abort);
         resolve(value);

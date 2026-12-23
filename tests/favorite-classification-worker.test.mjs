@@ -99,14 +99,85 @@ test('重置终止 Worker，丢弃旧结果并允许下次重新创建', async (
   runtime.dispose();
 });
 
-test('Worker 崩溃释放全部等待任务，不遗留整理状态', async () => {
+test('Worker 崩溃释放全部等待任务并给出异常提示（区别于主动取消），不遗留整理状态', async () => {
   const { runtime, instances } = setup();
   const tasks = [
     runtime.classify([], {}, new Map(), '', 1),
     runtime.classify([], {}, new Map(), '', 1),
   ];
-  const rejected = Promise.all(tasks.map((task) => assert.rejects(task, /分类整理已取消/)));
+  const rejected = Promise.all(tasks.map((task) => assert.rejects(task, /后台服务异常/)));
   instances[0].onerror();
   await rejected;
   assert.equal(instances[0].terminated, true);
+});
+
+test('Worker 崩溃或构造失败时自动降级主线程整理，postMessage 抛错不误删其他任务', async () => {
+  // 1. 运行中崩溃降级：主线程计算结果被返回，且不向用户抛「已取消」
+  const { runtime, instances } = setup();
+  const fallbackResult = { ...result(), selectedKey: 'fallback' };
+  const fallbackInstances = [];
+  class FallbackFakeWorker {
+    constructor() {
+      fallbackInstances.push(this);
+    }
+    postMessage() {}
+    terminate() {}
+  }
+  const fallbackModule = { exports: {} };
+  new Function('module', 'exports', 'Worker', code)(
+    fallbackModule,
+    fallbackModule.exports,
+    FallbackFakeWorker,
+  );
+  const fallbackService = fallbackModule.exports.createFavoriteClassificationWorker(
+    async () => fallbackResult,
+  );
+  const degraded = fallbackService.classify([], {}, new Map(), '', 1);
+  fallbackInstances[0].onerror();
+  assert.deepEqual(await degraded, fallbackResult);
+  runtime.dispose();
+
+  // 2. Worker 构造直接抛错：直接降级 fallback
+  class FlakyWorker {
+    constructor() {
+      throw new Error('CSP 禁止 Worker');
+    }
+    postMessage() {}
+    terminate() {}
+  }
+  const module = { exports: {} };
+  new Function('module', 'exports', 'Worker', code)(module, module.exports, FlakyWorker);
+  const constructorFallbackService = module.exports.createFavoriteClassificationWorker(
+    async (_source, _def, _facts, _key, nowSeconds) => ({ ...fallbackResult, nowSeconds }),
+  );
+  assert.deepEqual(await constructorFallbackService.classify([], {}, new Map(), '', 42), {
+    ...fallbackResult,
+    nowSeconds: 42,
+  });
+});
+
+test('单个任务 postMessage 失败时仅移除本任务，保留先前在途任务', async () => {
+  const instances = [];
+  class SelectiveWorker {
+    messages = [];
+    constructor() {
+      instances.push(this);
+    }
+    postMessage(value) {
+      if (value.nowSeconds === 999) throw new Error('克隆失败');
+      this.messages.push(value);
+    }
+    reply(index, resultValue) {
+      this.onmessage({ data: { id: this.messages[index].id, result: resultValue } });
+    }
+    terminate() {}
+  }
+  const module = { exports: {} };
+  new Function('module', 'exports', 'Worker', code)(module, module.exports, SelectiveWorker);
+  const runtime = module.exports.createFavoriteClassificationWorker();
+  const first = runtime.classify([], {}, new Map(), '', 1);
+  await assert.rejects(runtime.classify([], {}, new Map(), '', 999), /克隆失败/);
+  instances[0].reply(0, result());
+  await first;
+  runtime.dispose();
 });

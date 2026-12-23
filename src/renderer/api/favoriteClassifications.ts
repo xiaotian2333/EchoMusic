@@ -81,6 +81,22 @@ const numberOf = (value: unknown): number | undefined => {
   const number = Number(value);
   return Number.isFinite(number) && Number.isInteger(number) && number >= 0 ? number : undefined;
 };
+/** 允许负数的有符号整数（错误码、单曲状态码等可能为负值，不能折叠为成功）。 */
+const signedIntOf = (value: unknown): number | undefined => {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^-?\d+$/.test(value))) {
+    return undefined;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) && Number.isInteger(number) ? number : undefined;
+};
+/** BPM 允许有限正小数（如 128.5），非正数或非数值回退 undefined。 */
+const bpmOf = (value: unknown): number | undefined => {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim() !== '')) {
+    return undefined;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : undefined;
+};
 const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
 /** 将上游业务错误保留为统一请求层的错误形态，便于弹窗显示服务端说明。 */
@@ -101,15 +117,15 @@ const throwIfCanceled = (signal?: AbortSignal) => {
 /** 新版上游返回原始协议包，业务校验与页面字段投影在渲染层完成。 */
 const unwrapData = (response: unknown, classify = false): unknown => {
   const body = recordOf(response);
-  const code = numberOf(body.errcode ?? body.error_code) ?? 0;
-  if (numberOf(body.status) !== 1 || code !== 0) {
+  const code = signedIntOf(body.errcode ?? body.error_code) ?? 0;
+  if (signedIntOf(body.status) !== 1 || code !== 0) {
     throw classificationError(
       textOf(body.error) || textOf(body.errmsg) || textOf(body.msg) || '智能分类请求失败',
       body,
     );
   }
   const data = body.data;
-  const downgrade = numberOf(recordOf(data).downgrade);
+  const downgrade = signedIntOf(recordOf(data).downgrade);
   if (classify && downgrade !== undefined && downgrade !== 0) {
     throw classificationError('智能分类暂不可用，请稍后重试', body);
   }
@@ -253,12 +269,12 @@ export const getFavoriteAudioExtend = async (
         year: numberOf(yearText) ?? 0,
         genre: idOf(recordOf(row.tagmap).genre0) || '0',
         attributes: idOf(recordOf(row.ipmap).attr0) || '0',
-        bpm: numberOf(recordOf(row.extra).bpm) ?? 0,
+        bpm: bpmOf(recordOf(row.extra).bpm) ?? 0,
         artists: listOf(row.authors).map((author) => {
           const artist = recordOf(recordOf(author).base);
           return { id: idOf(artist.author_id), name: textOf(artist.author_name) };
         }),
-        status: numberOf(row.__status) ?? 1,
+        status: signedIntOf(row.__status) ?? 1,
       };
     }),
   };

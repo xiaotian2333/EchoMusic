@@ -61,6 +61,7 @@ function createPage({ mapTopSong } = {}) {
   const historyCalls = [];
   const warnings = [];
   const infos = [];
+  const successes = [];
   const playCalls = [];
   const mountedHooks = [];
   let sessionCallback = null;
@@ -117,6 +118,7 @@ function createPage({ mapTopSong } = {}) {
       useToastStore: () => ({
         warning: (message) => warnings.push(message),
         info: (message) => infos.push(message),
+        success: (message) => successes.push(message),
       }),
     },
     '@/utils/themedCover': {
@@ -177,6 +179,7 @@ function createPage({ mapTopSong } = {}) {
     historyCalls,
     warnings,
     infos,
+    successes,
     playCalls,
     mount,
     stop: () => scope.stop(),
@@ -642,6 +645,50 @@ test('VIP 追加：仅当天就绪且非历史视图可用，追加、失败重�
   });
   await flush();
   assert.equal(p.api.todaySongs.value.length, 1);
+});
+
+test('VIP 追加：按歌曲 ID 去重交集与批内重复、提示成功首数并读取 error/errmsg 错误原因', async (t) => {
+  const p = createPage();
+  t.after(() => p.stop());
+  p.mount();
+  p.dailyCalls[0].resolve({
+    status: 1,
+    data: { creation_date: '20261224', song_list: [songItem(1, '基础1'), songItem(2, '基础2')] },
+  });
+  await flush();
+
+  const append = p.api.loadDailyMore();
+  p.moreCalls[0].resolve({
+    status: 1,
+    data: {
+      song_list: [songItem(2, '交集重复'), songItem(3, '新歌'), songItem(3, '批内重复')],
+    },
+  });
+  await append;
+  await flush();
+  assert.deepEqual(
+    p.api.todaySongs.value.map((song) => song.id),
+    ['1', '2', '3'],
+  );
+  assert.deepEqual(p.successes, ['已追加 1 首 VIP 推荐']);
+  assert.equal(p.api.dailyMoreButtonLabel.value, '已追加');
+
+  // 非 VIP 等业务拒绝：透传上游 error / errmsg 字段
+  p.api.retryCurrentSongs();
+  p.dailyCalls[1].resolve({
+    status: 1,
+    data: { creation_date: '20261224', song_list: [songItem(1)] },
+  });
+  await flush();
+  const denied = p.api.loadDailyMore();
+  p.moreCalls[1].resolve({ status: 0, error: '仅 VIP 会员可用' });
+  await denied;
+  assert.deepEqual(p.warnings, ['仅 VIP 会员可用']);
+
+  const deniedMsg = p.api.loadDailyMore();
+  p.moreCalls[2].resolve({ status: 0, errmsg: '今日追加次数已达上限' });
+  await deniedMsg;
+  assert.deepEqual(p.warnings, ['仅 VIP 会员可用', '今日追加次数已达上限']);
 });
 
 test('getEverydayMore 以 POST 请求 /everyday/more 并携带 iOS 平台', async () => {

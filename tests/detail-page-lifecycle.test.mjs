@@ -1985,6 +1985,26 @@ test('Album: 空详情提示已下架或暂不可用且保留续播进度，请�
   assert.deepEqual(f.player.resumeScopes, scopesSnapshot);
   assert.deepEqual(f.player.$state, stateSnapshot);
 
+  // 新版返回空壳后旧版网络异常、status=0、缺 status 或非零 error_code 时，不残留已下架提示
+  f.api.getAlbumAudios = async () => ({ status: 1, data: { album_info: {} } });
+  for (const legacyResult of [
+    async () => {
+      throw new Error('legacy offline');
+    },
+    async () => ({ status: 0, error: '限流' }),
+    async () => ({ error: '缺少 status' }),
+    async () => ({ status: 1, error_code: 20018 }),
+  ]) {
+    f.api.getAlbumDetail = legacyResult;
+    await f.view.fetchData();
+    await bounded(f.loader().waitForAll());
+    assert.equal(f.view.album.value, null);
+    assert.equal(f.view.albumDetailError.value, '');
+    const mixedHtml = await renderDetailState('Album', f.view);
+    assert.ok(mixedHtml.includes('暂时无法加载专辑'));
+    assert.ok(!mixedHtml.includes('该专辑已下架或暂不可用'));
+  }
+
   // 请求失败不是空详情，回落到通用错误态，不伪装成已下架
   f.api.getAlbumAudios = async () => {
     throw new Error('offline');

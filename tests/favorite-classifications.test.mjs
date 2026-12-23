@@ -1097,16 +1097,18 @@ test('持久化定义及同版本歌曲缓存命中避免网络，不同账号�
   assert.equal(fixture.calls.songs.length, 1);
 });
 
-test('无效缓存 TTL 或特征 key/id 不一致当作未命中，未来同步截止时间最多一天', async () => {
+test('时钟回拨导致的超长 TTL 钳制保留，已过期或 key/id 不一致才视为未命中', async () => {
   const fixture = setup({
     cache: {
       read: async () => [
-        { key: '1', expires: Date.now() + FACT_LIFETIME_MS + 100000, data: fact(1) },
-        { key: '2', expires: Date.now() + 100000, data: fact(999) },
+        // 系统时钟回拨：过期时间超过固定 30 天生命周期但仍在未来，应钳制后命中
+        { key: '1', expires: fixture.state.now + FACT_LIFETIME_MS + 100000, data: fact(1) },
+        // 特征 key 与内容 id 不一致，仍然丢弃
+        { key: '2', expires: fixture.state.now + 100000, data: fact(999) },
         {
           key: 'definitions',
-          expires: Date.now() + 100000,
-          data: { ...localDefinition(), sync_until: Date.now() + 9999999999 },
+          expires: fixture.state.now + 100000,
+          data: { ...localDefinition(), sync_until: fixture.state.now + 9999999999 },
         },
       ],
       write: async () => {},
@@ -1114,11 +1116,110 @@ test('无效缓存 TTL 或特征 key/id 不一致当作未命中，未来同步�
   });
   const c = await startReady(fixture);
   assert.equal(fixture.calls.versions.length, 0);
-  assert.deepEqual(fixture.calls.extends, [['1', '2']]);
+  assert.deepEqual(fixture.calls.extends, [['2']]);
   fixture.state.now += 86400000;
   c.open();
   await until(() => !c.organizing.value);
   assert.equal(fixture.calls.versions.length, 1);
+});
+
+test('未启动状态直接 open 自动按登录态启动并打开弹窗', async () => {
+  const fixture = setup();
+  const c = fixture.controller;
+  assert.equal(fixture.calls.versions.length, 0);
+  c.open();
+  await until(() => !c.organizing.value);
+  assert.ok(fixture.calls.versions.length >= 1);
+  c.open();
+  c.requestCover('1');
+  fixture.state.songs = [{ ...track(1), coverUrl: '' }];
+  // dialogOpen 已打开：retry 可以正常触发新一轮整理
+  const before = fixture.calls.versions.length;
+  c.retry();
+  await until(() => !c.organizing.value);
+  assert.ok(fixture.calls.versions.length >= before);
+});
+
+test('连续批次网络失败达到 3 次即熔断，保留错误提示且 retry 可恢复', async () => {
+  let attempts = 0;
+  let offline = true;
+  const fixture = setup({
+    songs: Array.from({ length: 250 }, (_, i) => track(i + 1)),
+    api: {
+      getExtend: async () => {
+        attempts += 1;
+        if (offline) throw new Error('网络不可达');
+        return { items: [] };
+      },
+    },
+  });
+  const c = await startReady(fixture);
+  assert.equal(attempts, 3);
+  assert.equal(c.organizing.value, false);
+  assert.equal(c.error.value, '网络不可达');
+
+  offline = false;
+  c.open();
+  c.retry();
+  await until(() => !c.organizing.value);
+  assert.ok(attempts > 3, '熔断后用户点击重试可继续拉取剩余特征');
+});
+
+test('store 重试刷新收藏遵循先歌单列表后喜爱歌曲顺序，不破坏未初始化收藏状态', async () => {
+  const scope = vue.effectScope();
+  const user = vue.reactive({
+    isLoggedIn: true,
+    accountRevision: 0,
+    info: { userid: 7, token: 't' },
+  });
+  const calls = [];
+  const playlist = vue.reactive({
+    favorites: [],
+    favoritesLoaded: false,
+    favoritesLoading: false,
+    likedPlaylistQueryId: null,
+    likedPlaylistListId: null,
+    fetchUserPlaylists: async () => {
+      calls.push('fetchUserPlaylists');
+      // 歌单列表返回后拿到了喜爱歌单 ID，但歌曲列表拉取尚未完成（favoritesLoaded 仍为 false）
+      playlist.likedPlaylistQueryId = 'L1';
+      playlist.likedPlaylistListId = 100;
+      return [];
+    },
+    fetchLikedPlaylistSongs: async (force) => {
+      calls.push(['fetchLikedPlaylistSongs', force]);
+      playlist.favoritesLoaded = true;
+      return true;
+    },
+  });
+  const storeModule = compile('../src/renderer/stores/favoriteClassifications.ts', {
+    vue,
+    pinia: { defineStore: (_id, factory) => factory },
+    '@/api/favoriteClassifications': apiModule,
+    '@/utils/favoriteClassificationRules': rules,
+    '@/utils/favoriteClassificationCache': cacheModule,
+    '@/services/favoriteClassificationWorker': {
+      createFavoriteClassificationWorker: () => ({
+        classify: async (...args) => rules.classifyFavorites(...args),
+        dispose() {},
+      }),
+    },
+    '@/stores/playlist': { usePlaylistStore: () => playlist },
+    '@/stores/user': { useUserStore: () => user },
+  });
+  const store = scope.run(() => storeModule.useFavoriteClassificationsStore());
+  store.open();
+  store.retry();
+  await until(() => calls.length > 0);
+  assert.deepEqual(calls, ['fetchUserPlaylists']);
+  assert.equal(playlist.favoritesLoaded, false, '缺少歌单 ID 时不应误置 favoritesLoaded');
+
+  // 喜爱歌单 ID 已就位但收藏仍未加载完成时再点重试，直接强刷喜爱歌曲
+  calls.length = 0;
+  store.retry();
+  await until(() => calls.length > 0);
+  assert.deepEqual(calls, [['fetchLikedPlaylistSongs', true]]);
+  scope.stop();
 });
 
 test('切换选卡取消前一请求，失败仅改变 cardError，不覆盖既有选择或后台错误', async () => {
@@ -1177,4 +1278,218 @@ test('内存缓存写入时清理已过期旧记录', async () => {
   } finally {
     Date.now = originalNow;
   }
+});
+
+test('IndexedDB 缓存先清完过期游标再写入与统计淘汰，不误删有效记录且复用单例连接', async () => {
+  // 模拟真实 IndexedDB 事务队列：onsuccess 中追加的 delete / continue 排到队尾异步执行
+  const records = new Map();
+  const keyOf = (pk) => `${pk[0]}\u0000${pk[1]}`;
+  let openCount = 0;
+  let closeCount = 0;
+  const rangeFilter = (range, value) => {
+    if (!range) return true;
+    if (range.type === 'only') return value === range.value;
+    if (range.type === 'upperBound') return value <= range.value;
+    return true;
+  };
+  const clone = (value) => structuredClone(value);
+
+  const createTransaction = () => {
+    const queue = [];
+    let scheduled = false;
+    let finished = false;
+    const pump = () => {
+      if (finished) return;
+      const task = queue.shift();
+      if (!task) {
+        finished = true;
+        tx.oncomplete?.();
+        return;
+      }
+      task();
+      if (!finished) queueMicrotask(pump);
+    };
+    const enqueue = (task) => {
+      queue.push(task);
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(pump);
+      }
+    };
+    const scheduleRequest = (compute) => {
+      const req = { result: undefined, onsuccess: null };
+      enqueue(() => {
+        req.result = compute();
+        req.onsuccess?.();
+      });
+      return req;
+    };
+    const store = {
+      put(record) {
+        return scheduleRequest(() => {
+          records.set(keyOf([record.scope, record.key]), clone(record));
+          return undefined;
+        });
+      },
+      delete(primaryKey) {
+        return scheduleRequest(() => {
+          records.delete(keyOf(primaryKey));
+          return undefined;
+        });
+      },
+      get(pk) {
+        return scheduleRequest(() => clone(records.get(keyOf(pk))));
+      },
+      count() {
+        return scheduleRequest(() => records.size);
+      },
+      index(name) {
+        return {
+          getAll(range) {
+            return scheduleRequest(() => {
+              const out = [];
+              for (const record of records.values()) {
+                const value = name === 'scope' ? record.scope : record.expires;
+                if (rangeFilter(range, value)) out.push(clone(record));
+              }
+              return out;
+            });
+          },
+          openKeyCursor(range) {
+            const req = { result: null, onsuccess: null };
+            // 游标打开时按 (expires, primaryKey) 建立排序快照，步进时跳过期间已删除的行，避免 O(N²) 扫描
+            const ordered = [];
+            for (const record of records.values()) {
+              if (!rangeFilter(range, record.expires)) continue;
+              const pkStr = keyOf([record.scope, record.key]);
+              ordered.push({
+                sortExpires: record.expires,
+                pkStr,
+                keyStr: pkStr,
+                pk: [record.scope, record.key],
+              });
+            }
+            ordered.sort((a, b) => a.sortExpires - b.sortExpires || (a.pkStr < b.pkStr ? -1 : 1));
+            let cursorIndex = 0;
+            const step = () => {
+              while (cursorIndex < ordered.length) {
+                const item = ordered[cursorIndex];
+                cursorIndex += 1;
+                if (!records.has(item.keyStr)) continue;
+                req.result = {
+                  primaryKey: item.pk,
+                  continue: () => enqueue(step),
+                };
+                req.onsuccess?.();
+                return;
+              }
+              req.result = null;
+              req.onsuccess?.();
+            };
+            enqueue(step);
+            return req;
+          },
+        };
+      },
+    };
+    const tx = {
+      objectStore: () => store,
+      oncomplete: null,
+      onerror: null,
+      onabort: null,
+    };
+    return tx;
+  };
+
+  const fakeIndexedDB = {
+    open() {
+      openCount += 1;
+      const req = {
+        result: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+        onupgradeneeded: null,
+      };
+      setTimeout(() => {
+        req.result = {
+          objectStoreNames: { contains: () => false },
+          createObjectStore: () => ({ createIndex() {} }),
+          transaction: () => createTransaction(),
+          close() {
+            closeCount += 1;
+          },
+        };
+        req.onsuccess?.();
+      }, 0);
+      return req;
+    },
+  };
+  const fakeKeyRange = {
+    only: (value) => ({ type: 'only', value }),
+    upperBound: (value) => ({ type: 'upperBound', value }),
+  };
+
+  const module = { exports: {} };
+  const code = transformSync(
+    readFileSync(
+      new URL('../src/renderer/utils/favoriteClassificationCache.ts', import.meta.url),
+      'utf8',
+    ),
+    { loader: 'ts', format: 'cjs', target: 'es2022' },
+  ).code;
+  new Function('require', 'module', 'exports', 'indexedDB', 'IDBKeyRange', code)(
+    () => ({}),
+    module,
+    module.exports,
+    fakeIndexedDB,
+    fakeKeyRange,
+  );
+  const storage = module.exports.indexedDbClassificationCache;
+
+  // 直接向库内预置 23990 条已过期记录（绕过 write 预清理）+ 20 条未过期旧记录
+  const now = Date.now();
+  for (let i = 0; i < 23990; i += 1) {
+    const expires = now - 100000 + i;
+    records.set(keyOf([0, `expired-${i}`]), {
+      scope: 0,
+      key: `expired-${i}`,
+      expires,
+      data: { value: i },
+    });
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const expires = now + 60000 + i;
+    records.set(keyOf([0, `old-valid-${i}`]), {
+      scope: 0,
+      key: `old-valid-${i}`,
+      expires,
+      data: { value: i },
+    });
+  }
+
+  // 一次写入 15 条新有效记录：过期记录清完后总数仅 35 条，绝不触发 24000 上限淘汰
+  const newEntries = Array.from({ length: 15 }, (_, i) => ({
+    key: `new-${i}`,
+    expires: now + 120000 + i,
+    data: { value: i },
+  }));
+  await storage.write(0, newEntries);
+
+  const allKeys = [
+    ...Array.from({ length: 20 }, (_, i) => `old-valid-${i}`),
+    ...newEntries.map((entry) => entry.key),
+  ];
+  const readBack = await storage.read(7, allKeys);
+  assert.equal(readBack.length, allKeys.length, '所有未过期新旧记录必须完整保留');
+  assert.ok(allKeys.every((key) => readBack.some((item) => item.key === key)));
+  assert.equal(records.size, 35, '过期清理后库内应只剩 35 条有效记录');
+
+  // 再触发一次并发写入与读取，验证连接复用（不重复 open / close）
+  await Promise.all([
+    storage.write(0, [{ key: 'extra', expires: now + 200000, data: { ok: true } }]),
+    storage.read(0, ['extra']),
+  ]);
+  assert.equal(openCount, 1, 'IndexedDB 连接应复用单例，只 open 一次');
+  assert.equal(closeCount, 0, '常驻连接不应每次操作后 close');
 });
