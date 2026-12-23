@@ -102,3 +102,16 @@ test('desktop lyrics show only the requested tracks when both are available', ()
     ['next', '下一行'],
   ]);
 });
+
+test('toggling secondary tracks immediately hides departing secondary lines without touching primary transitions', () => {
+  const normalized = desktop.replace(/\r\n/g, '\n');
+  assert.ok(normalized.includes('watch(lyricsMode,'));
+  assert.ok(normalized.includes("{ 'clear-departing-secondary': clearDepartingSecondary }"));
+  assert.ok(normalized.includes(':data-lyric-kind="line.kind"'));
+  assert.ok(
+    normalized.includes(
+      ".lyric-container.clear-departing-secondary .lyric-slide-leave-active[data-lyric-kind='secondary']",
+    ),
+  );
+  assert.ok(normalized.includes(".lyric-slide-vertical-leave-active[data-lyric-kind='secondary']"));
+});

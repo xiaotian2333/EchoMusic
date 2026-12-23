@@ -556,6 +556,25 @@ const transitionName = computed(() =>
   isVerticalLayout.value ? 'lyric-slide-vertical' : 'lyric-slide',
 );
 
+// 切换译文/音译开关时立即隐藏正在离场淡出的旧副歌词（对齐 Next 清空离场快照），主歌词行过渡不受影响。
+const clearDepartingSecondary = ref(false);
+let clearDepartingSecondaryTimer: ReturnType<typeof setTimeout> | null = null;
+watch(lyricsMode, (nextMode, prevMode) => {
+  if (nextMode === prevMode) return;
+  clearDepartingSecondary.value = true;
+  if (clearDepartingSecondaryTimer) clearTimeout(clearDepartingSecondaryTimer);
+  clearDepartingSecondaryTimer = setTimeout(() => {
+    clearDepartingSecondary.value = false;
+    clearDepartingSecondaryTimer = null;
+  }, 240);
+});
+onBeforeUnmount(() => {
+  if (clearDepartingSecondaryTimer) {
+    clearTimeout(clearDepartingSecondaryTimer);
+    clearDepartingSecondaryTimer = null;
+  }
+});
+
 // ── 行高计算 ──
 
 const LYRIC_BASE_LINE_HEIGHT = 1.24;
@@ -1752,7 +1771,12 @@ onBeforeUnmount(() => {
         fontWeight,
         textShadow: lyricTextShadow,
       }"
-      :class="['lyric-container', alignment, lyricLayout]"
+      :class="[
+        'lyric-container',
+        alignment,
+        lyricLayout,
+        { 'clear-departing-secondary': clearDepartingSecondary },
+      ]"
       data-echo-lyric-scroller="desktop"
       :data-echo-lyric-current-index="currentIndex"
       :data-echo-lyric-scroll-index="visibleCurrentIndex"
@@ -1781,6 +1805,7 @@ onBeforeUnmount(() => {
           fontSize: line.kind === 'secondary' ? '0.72em' : index > 0 ? '0.8em' : '1em',
         }"
         data-echo-lyric-row
+        :data-lyric-kind="line.kind"
         :data-echo-lyric-index="line.index"
         :data-echo-lyric-current="line.active ? 'true' : 'false'"
         :data-echo-lyric-distance="line.index - currentIndex"
@@ -2534,6 +2559,15 @@ onBeforeUnmount(() => {
 }
 .lyric-slide-vertical-leave-active {
   position: absolute;
+}
+
+/* 切换译文/音译开关期间，离场的副歌词立即隐藏；即便类移除稍晚，leave-to 的 opacity: 0 也不会回闪。 */
+.lyric-container.clear-departing-secondary .lyric-slide-leave-active[data-lyric-kind='secondary'],
+.lyric-container.clear-departing-secondary
+  .lyric-slide-vertical-leave-active[data-lyric-kind='secondary'] {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  transition: none !important;
 }
 
 /* Hover 状态 */
