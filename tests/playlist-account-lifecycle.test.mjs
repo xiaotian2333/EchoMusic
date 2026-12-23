@@ -688,6 +688,7 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
     'albumCategories',
     'refreshFavorites',
     'loadActiveTabData',
+    'closeClassificationDialog',
     code,
   )(
     userSessionWatch.watchUserSession,
@@ -700,10 +701,11 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
     { value: {} },
     () => events.push('favorites'),
     () => events.push('active'),
+    () => events.push('close-classification'),
   );
   userStore.setUserInfo({ userid: 7, token: 'renewed' });
   await vue.nextTick();
-  assert.deepEqual(events, ['followed', 'videos', 'favorites', 'active']);
+  assert.deepEqual(events, ['close-classification', 'followed', 'videos', 'favorites', 'active']);
 });
 
 test('collection reset retires local change history for reused playlist IDs and preserves the playback queue', async () => {

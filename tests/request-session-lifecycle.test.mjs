@@ -69,13 +69,18 @@ const setup = (send, device = {}) => {
     chains = 0;
   let origin = { type: 'host' };
   const calls = [],
-    timers = [];
+    timers = [],
+    cancellations = [];
   const window = {
     electron: {
       api: {
         request: async (config) => {
           calls.push(config);
           return send(config, calls.length);
+        },
+        cancel: async (requestId) => {
+          cancellations.push(requestId);
+          return { ok: true };
         },
       },
     },
@@ -122,6 +127,7 @@ const setup = (send, device = {}) => {
     user,
     calls,
     timers,
+    cancellations,
     get notices() {
       return notices;
     },
@@ -133,6 +139,41 @@ const setup = (send, device = {}) => {
     },
   };
 };
+
+test('可取消请求通过拦截链传递请求 ID，取消后不处理迟到鉴权错误', async () => {
+  const pending = deferred();
+  const api = setup(() => pending.promise);
+  const controller = new AbortController();
+  const result = api.request.get('/youth/classify/songs', { signal: controller.signal });
+  assert.equal(api.calls.length, 1);
+  assert.match(api.calls[0].requestId, /^host-request-/);
+  assert.ok(!('signal' in api.calls[0]), '信号不得跨 IPC 克隆');
+  controller.abort();
+  await assert.rejects(result, (error) => error.code === 'ERR_CANCELED');
+  assert.deepEqual(api.cancellations, [api.calls[0].requestId]);
+  pending.resolve({ status: 502, body: { error_code: 20018 } });
+  await flush();
+  assert.equal(api.notices, 0);
+  assert.equal(api.calls.length, 1);
+});
+
+test('已取消的请求不发送，正常请求仍保持原有返回语义', async () => {
+  const api = setup(() => ok({ status: 1, data: { items: [] } }));
+  const canceled = new AbortController();
+  canceled.abort();
+  await assert.rejects(
+    api.request.get('/youth/audio/cover', { signal: canceled.signal }),
+    (error) => error.code === 'ERR_CANCELED',
+  );
+  assert.equal(api.calls.length, 0);
+  const controller = new AbortController();
+  assert.deepEqual(await api.request.get('/youth/audio/cover', { signal: controller.signal }), {
+    status: 1,
+    data: { items: [] },
+  });
+  controller.abort();
+  assert.equal(api.cancellations.length, 0, '结束后应摘除取消监听');
+});
 
 test('another account login retains device identity and excludes the active account credentials', async () => {
   const api = setup(() => ok(), { dfid: 'dfid', mid: 'mid', uuid: 'uuid', guid: 'guid' });

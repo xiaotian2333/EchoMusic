@@ -10,6 +10,7 @@ import {
   computed,
   nextTick,
   onActivated,
+  onDeactivated,
   onMounted,
   onUnmounted,
   ref,
@@ -22,6 +23,7 @@ import { useSettingStore } from '@/stores/setting';
 import { useUserStore } from '@/stores/user';
 import { useVideoCollectionStore } from '@/stores/videoCollection';
 import { usePlaylistCoversStore } from '@/stores/playlistCovers';
+import { useFavoriteClassificationsStore } from '@/stores/favoriteClassifications';
 import { useToastStore } from '@/stores/toast';
 import { useThemeStore } from '@/stores/theme';
 import { getAlbumCategories } from '@/api/album';
@@ -48,6 +50,7 @@ import BatchActionDrawer from '@/components/music/BatchActionDrawer.vue';
 import CardBatchDrawer from '@/components/music/CardBatchDrawer.vue';
 import ContextMenuPanel from '@/components/music/ContextMenuPanel.vue';
 import PlaylistOrderDialog from '@/components/music/PlaylistOrderDialog.vue';
+import FavoriteClassificationDialog from '@/components/music/FavoriteClassificationDialog.vue';
 import type { PlaylistOrderTarget } from '@/services/playlistOrdering';
 import VirtualGrid from '@/components/ui/VirtualGrid.vue';
 import AlbumCard from '@/components/music/AlbumCard.vue';
@@ -57,12 +60,27 @@ import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import Button from '@/components/ui/Button.vue';
 import { useScrollContainer } from '@/composables/usePageScroll';
 import { useStickyTabsLayout } from '@/composables/useStickyTabsLayout';
-import { iconCurrentLocation, iconHeart, iconList, iconPlay, iconArrowsSort } from '@/icons';
+import {
+  iconCurrentLocation,
+  iconHeart,
+  iconList,
+  iconPlay,
+  iconArrowsSort,
+  iconFilter,
+} from '@/icons';
 import { replaceQueueAndPlay } from '@/utils/playback';
 import { requestResumeHintPlay } from '@/utils/resumeHint';
 import { filterSongsByQuery, sortSongs } from '@/utils/songList';
 
 const playlistStore = usePlaylistStore();
+const classificationStore = useFavoriteClassificationsStore();
+// 新页面实例回到全部收藏；KeepAlive 再激活不清除已选分类。
+classificationStore.clearSelection();
+const showClassificationDialog = ref(false);
+const closeClassificationDialog = () => {
+  showClassificationDialog.value = false;
+  classificationStore.close();
+};
 const playerStore = usePlayerStore();
 const settingStore = useSettingStore();
 const userStore = useUserStore();
@@ -86,7 +104,9 @@ const sliverHeaderRef = ref<InstanceType<typeof SliverHeader> | null>(null);
 const { tabsTop, tabsMinHeight } = useStickyTabsLayout(sliverHeaderRef);
 
 // ========== 歌曲 Tab ==========
+// 保留全收藏源供页头统计，搜索、排序和批量操作仅使用当前分类投影。
 const songs = computed(() => playlistStore.favorites);
+const classificationSongs = computed(() => classificationStore.filterSongs(songs.value));
 const favoritesLoading = computed(() => playlistStore.favoritesLoading);
 // 加载状态跟随实际请求，不能从会被缓存保留的刷新查询参数推导。
 const routeRefreshLoading = ref(false);
@@ -127,8 +147,8 @@ const favoriteCoverUrl = computed(() => {
 });
 
 const sortedSongs = computed(() => {
-  return sortSongs(songs.value, sortField.value, sortOrder.value, {
-    indexSource: songs.value,
+  return sortSongs(classificationSongs.value, sortField.value, sortOrder.value, {
+    indexSource: classificationSongs.value,
   });
 });
 const displayedSongs = computed(() => filterSongsByQuery(sortedSongs.value, searchQuery.value));
@@ -149,18 +169,16 @@ const handleSort = (field: SortField) => {
 const handlePlayAll = async () => {
   const queueSongs = displayedSongs.value.slice() as Song[];
   if (queueSongs.length === 0) return;
-  const queueOpts = {
-    queueId: 'queue:favorites',
-    title: '我最喜爱',
-    subtitle: '',
-    type: 'playlist' as const,
-  };
+  const queueOpts = { ...classificationStore.queueContext };
   // 先用已加载的歌曲开始播放
   await replaceQueueAndPlay(playlistStore, playerStore, queueSongs, 0, undefined, queueOpts);
   // 后台等待全部加载完，静默更新播放队列
   const allSongs = Array.from(await playlistStore.waitForFavoritesLoaded()) as Song[];
-  const sortedAllSongs = sortSongs(allSongs, sortField.value, sortOrder.value, {
-    indexSource: allSongs,
+  // 等待期间若换了分类，不得把新分类歌曲写进旧分类队列。
+  if (classificationStore.queueContext.queueId !== queueOpts.queueId) return;
+  const classifiedAllSongs = classificationStore.filterSongs(allSongs);
+  const sortedAllSongs = sortSongs(classifiedAllSongs, sortField.value, sortOrder.value, {
+    indexSource: classifiedAllSongs,
   });
   const displayedAllSongs = filterSongsByQuery(sortedAllSongs, searchQuery.value);
   if (displayedAllSongs.length > queueSongs.length) {
@@ -175,17 +193,19 @@ const handlePlayAll = async () => {
 const handleSongDoubleTapPlay = async (song: Song) => {
   const queueSongs = displayedSongs.value.slice() as Song[];
   if (queueSongs.length === 0) return;
-  await replaceQueueAndPlay(playlistStore, playerStore, queueSongs, 0, song, {
-    queueId: 'queue:favorites',
-    title: '我最喜爱',
-    subtitle: '',
-    type: 'playlist',
-  });
+  await replaceQueueAndPlay(
+    playlistStore,
+    playerStore,
+    queueSongs,
+    0,
+    song,
+    classificationStore.queueContext,
+  );
 };
 
 const handleLocate = () => songListRef.value?.scrollToActive?.();
 const openBatchDrawer = () => {
-  if (songs.value.length === 0) return;
+  if (classificationSongs.value.length === 0) return;
   showBatchDrawer.value = true;
 };
 
@@ -865,6 +885,15 @@ const scrollContainerRef = useScrollContainer();
 
 const pageScrollRef = ref<PageScrollHandle | null>(null);
 const { onTabPointerDown, onTabDoubleClick } = useTabDoubleClickTop(() => pageScrollRef.value);
+watch(
+  () => classificationStore.appliedRevision,
+  () => {
+    closeClassificationDialog();
+    // 应用分类只回顶，不改变当前搜索条件和排序。
+    void nextTick(() => pageScrollRef.value?.scrollToTop());
+  },
+);
+watch(() => classificationStore.resetRevision, closeClassificationDialog);
 const loadMoreSentinelRef = ref<HTMLElement | null>(null);
 let loadMoreObserver: IntersectionObserver | null = null;
 
@@ -930,6 +959,8 @@ const loadActiveTabData = () => {
   if (!isActive.value) return;
   if (!isLoggedIn.value) return;
   if (!currentUserKey.value) return;
+  // 分类在实际激活歌曲 tab 后按账号启动一次，离开页面仍继续后台整理。
+  if (activeTab.value === 'songs') classificationStore.start();
   // 歌手/用户/视频的徽标要一进页面就有，所以不等点开 tab 就先静默拉一次
   if (!followedLoaded.value) void fetchFollowed();
   if (!videosLoaded.value) void fetchVideos(true);
@@ -938,7 +969,10 @@ const loadActiveTabData = () => {
   }
 };
 
-watch(activeTab, loadActiveTabData);
+watch([activeTab, isActive], () => {
+  if (!isActive.value || activeTab.value !== 'songs') closeClassificationDialog();
+  loadActiveTabData();
+});
 
 onMounted(async () => {
   void refreshFavorites();
@@ -954,12 +988,15 @@ onActivated(() => {
   }
 });
 
+onDeactivated(closeClassificationDialog);
 onUnmounted(() => {
+  closeClassificationDialog();
   loadMoreObserver?.disconnect();
   loadMoreObserver = null;
 });
 
 watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
+  closeClassificationDialog();
   accountGeneration += 1;
   albumCategoriesGeneration += 1;
   albumCategories.value = {};
@@ -1026,13 +1063,30 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
           </template>
 
           <template #actions>
-            <ActionRow
-              v-if="activeTab === 'songs'"
-              :play-disabled="songs.length === 0"
-              :batch-disabled="songs.length === 0"
-              @play="handlePlayAll"
-              @batch="openBatchDrawer"
-            />
+            <div v-if="activeTab === 'songs'" class="favorites-song-actions">
+              <ActionRow
+                :play-disabled="classificationSongs.length === 0"
+                :batch-disabled="classificationSongs.length === 0"
+                @play="handlePlayAll"
+                @batch="openBatchDrawer"
+              />
+              <Button
+                :variant="classificationStore.selectedKey ? 'soft-primary' : 'soft-secondary'"
+                size="default"
+                type="button"
+                class="favorites-classification-button"
+                :tooltip="classificationStore.selectedName || '智能分类'"
+                :aria-pressed="Boolean(classificationStore.selectedKey)"
+                aria-haspopup="dialog"
+                :aria-expanded="showClassificationDialog"
+                @click="showClassificationDialog = true"
+              >
+                <Icon :icon="iconFilter" width="16" height="16" class="shrink-0" />
+                <span class="favorites-classification-name">{{
+                  classificationStore.selectedName || '智能分类'
+                }}</span>
+              </Button>
+            </div>
             <Button
               v-else-if="activeCardTab"
               variant="soft-secondary"
@@ -1050,7 +1104,7 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
               <Button
                 variant="unstyled"
                 size="icon"
-                :disabled="songs.length === 0"
+                :disabled="classificationSongs.length === 0"
                 @click="handlePlayAll"
                 class="action-icon hover:bg-[var(--control-hover-bg)] text-primary-text"
               >
@@ -1059,11 +1113,25 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
               <Button
                 variant="unstyled"
                 size="icon"
-                :disabled="songs.length === 0"
+                :disabled="classificationSongs.length === 0"
                 @click="openBatchDrawer"
                 class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
               >
                 <Icon :icon="iconList" width="18" height="18" />
+              </Button>
+              <Button
+                variant="unstyled"
+                size="icon"
+                type="button"
+                class="action-icon hover:bg-[var(--control-hover-bg)]"
+                :class="classificationStore.selectedKey ? 'text-primary-text' : 'icon-action'"
+                :tooltip="classificationStore.selectedName || '智能分类'"
+                :aria-pressed="Boolean(classificationStore.selectedKey)"
+                aria-haspopup="dialog"
+                :aria-expanded="showClassificationDialog"
+                @click="showClassificationDialog = true"
+              >
+                <Icon :icon="iconFilter" width="18" height="18" />
               </Button>
             </template>
             <Button
@@ -1099,7 +1167,9 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                     @dblclick="onTabDoubleClick"
                   >
                     <TabsTrigger value="songs">
-                      <span class="badge-label">歌曲 <Badge :count="songs.length" /></span>
+                      <span class="badge-label"
+                        >歌曲 <Badge :count="classificationSongs.length"
+                      /></span>
                     </TabsTrigger>
                     <TabsTrigger value="singers">
                       <span class="badge-label"
@@ -1226,7 +1296,7 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
 
           <BatchActionDrawer
             v-model:open="showBatchDrawer"
-            :songs="songs"
+            :songs="classificationSongs"
             source-id="favorites"
             remove-context="favorites"
             :on-batch-remove="handleBatchUnfavorite"
@@ -1245,12 +1315,7 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                 :disableInternalFilter="true"
                 :activeId="activeSongId"
                 :showCover="true"
-                :queueOptions="{
-                  queueId: 'queue:favorites',
-                  title: '我最喜爱',
-                  subtitle: '',
-                  type: 'playlist',
-                }"
+                :queueOptions="classificationStore.queueContext"
                 :enableDefaultDoubleTapPlay="true"
                 :onSongDoubleTapPlay="
                   settingStore.playbackQueueMode === 'context' ? handleSongDoubleTapPlay : undefined
@@ -1428,6 +1493,10 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
       </template>
     </div>
   </PageScrollContainer>
+  <FavoriteClassificationDialog
+    v-model:open="showClassificationDialog"
+    :favorite-count="songs.length"
+  />
   <PlaylistOrderDialog
     v-if="showPlaylistOrder && playlistOrderTarget"
     v-model:open="showPlaylistOrder"
@@ -1462,6 +1531,39 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
 
 <style scoped>
 @reference "@/style.css";
+
+.favorites-song-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.favorites-classification-button {
+  flex-shrink: 0;
+  max-width: 132px;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.favorites-classification-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 展开区空间受封面占位影响，窄页只保留分类图标。 */
+@container (max-width: 380px) {
+  .favorites-classification-button {
+    width: var(--button-height, 36px);
+    padding-inline: 0;
+  }
+  .favorites-classification-name {
+    display: none;
+  }
+}
 
 .favorites-tab-list :deep(.tab-trigger) {
   font-size: 14px;
