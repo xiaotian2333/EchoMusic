@@ -1920,6 +1920,8 @@ export const usePlayerStore = defineStore(
           if (state.awaitingTrackLoad) return;
           // 卡死恢复 reload 期间，player 会先回报 duration=0，忽略以免进度条最大值瞬间归零
           if (state.stallRecovering && duration <= 0) return;
+          // 对齐 Next 非正时长护栏：已知正时长时不被打开失败或输出重开的 0 时长覆盖
+          if (duration <= 0 && state.duration > 0) return;
           state.duration = duration;
           engine.updateMediaPlaybackState(buildMediaState(state));
           const trackDuration = state.currentTrackSnapshot?.duration ?? 0;
