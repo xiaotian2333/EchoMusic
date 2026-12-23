@@ -80,6 +80,8 @@ pub enum DecodeCommand {
 pub struct DecoderData {
     input_timing: Option<crate::input_timing::InputTiming>,
     reader: AudioReader,
+    /// 分轨候选校验阶段预解码并保留的首段 PCM；消费一次后清空。
+    primed_chunk: Option<DecodedAudioChunk>,
     embedded_metadata: Arc<crate::embedded_metadata::EmbeddedMetadata>,
     interrupt: Arc<AtomicBool>,
     duration: Option<Duration>,
@@ -305,6 +307,7 @@ impl DecoderData {
         Ok(Self {
             input_timing: None,
             reader,
+            primed_chunk: None,
             embedded_metadata,
             interrupt,
             duration,
@@ -433,6 +436,7 @@ impl DecoderData {
             .duration
             .is_some_and(|duration| seek_position_is_at_end(target, duration))
         {
+            self.primed_chunk = None;
             self.seeked_to_end = true;
             self.pending_playback_restart_position = None;
             return Ok(started.elapsed().as_millis());
@@ -455,6 +459,8 @@ impl DecoderData {
                     )
                 })
             })?;
+        // 读者已经移动；即使紧接取消，也不能保留旧位置的预解码首段。
+        self.primed_chunk = None;
         if is_cancelled() {
             return Err("decoder seek cancelled".to_string());
         }
@@ -467,26 +473,47 @@ impl DecoderData {
         self.pending_playback_restart_position = Some(position_secs.max(0.0));
     }
 
+    /// 校验分轨候选并保留首段 PCM，避免丢弃首帧或为校验重复打开。
+    pub(crate) fn prime_stem(&mut self) -> Result<(), String> {
+        let chunk = self
+            .read_chunk()?
+            .filter(|chunk| chunk.frames != 0)
+            .ok_or_else(|| "stem has no playable PCM".to_string())?;
+        self.primed_chunk = Some(chunk);
+        Ok(())
+    }
+
+    fn read_chunk(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
+        let chunk = self
+            .reader
+            .receive_frame()
+            .map_err(|err| format!("failed to decode audio source: {err}"))?
+            .map(|frame| decoded_chunk_from_frame(&frame))
+            .transpose()?;
+        let Some(chunk) = chunk else {
+            // 底层网络失败可能被解封装器折叠成 EOF，首帧前预算耗尽仍必须报错。
+            if let Some(timing) = &self.input_timing {
+                timing.check_startup_budget()?;
+            }
+            return Ok(None);
+        };
+        if chunk.frames > 0 {
+            if let Some(timing) = &self.input_timing {
+                timing.first_pcm();
+            }
+        }
+        Ok(Some(chunk))
+    }
+
     pub fn decode_next_chunk(&mut self) -> Result<Option<DecodedAudioChunk>, String> {
         loop {
-            let chunk = self
-                .reader
-                .receive_frame()
-                .map_err(|err| format!("failed to decode audio source: {err}"))?
-                .map(|frame| decoded_chunk_from_frame(&frame))
-                .transpose()?;
-            let Some(mut chunk) = chunk else {
-                // 底层网络失败可能被解封装器折叠成 EOF，首帧前预算耗尽仍必须报错。
-                if let Some(timing) = &self.input_timing {
-                    timing.check_startup_budget()?;
-                }
+            let next = match self.primed_chunk.take() {
+                Some(chunk) => Some(chunk),
+                None => self.read_chunk()?,
+            };
+            let Some(mut chunk) = next else {
                 return Ok(None);
             };
-            if chunk.frames > 0 {
-                if let Some(timing) = &self.input_timing {
-                    timing.first_pcm();
-                }
-            }
             self.apply_live_pts(&mut chunk);
             // Honour a pending sample-accurate alignment (seek landed on an earlier frame).
             if !align_switched_chunk(&mut chunk, &mut self.discard_before_secs) {
