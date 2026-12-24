@@ -445,8 +445,6 @@ impl DecoderData {
         F: FnMut(&mut AudioReader, Duration, SeekMode) -> Result<(), E>,
         E: std::fmt::Display,
     {
-        // 一旦进入定位流程（含入口即取消、seek 失败提前返回），都必须先丢弃旧位置的预解码首段。
-        self.primed_chunk = None;
         if is_cancelled() {
             return Err("decoder seek cancelled".to_string());
         }
@@ -457,12 +455,15 @@ impl DecoderData {
             .duration
             .is_some_and(|duration| seek_position_is_at_end(target, duration))
         {
+            // 到达末尾进入终止态：不再消费 reader，同时丢弃旧位置的预解码缓存。
+            self.primed_chunk = None;
             self.seeked_to_end = true;
             self.pending_playback_restart_position = None;
             return Ok(started.elapsed().as_millis());
         }
 
-        self.seeked_to_end = false;
+        // 仅在底层 reader 确认定位成功后才丢弃旧位置的预解码首段；入口取消或 seek 失败
+        // 且 reader 未移动时必须保留首段缓存，避免后续继续解码丢帧。
         perform_seek(&mut self.reader, target, SeekMode::Accurate).or_else(|accurate_err| {
             // Request cancellation is separate from the reader's temporary seek interrupt.
             if is_cancelled() {
@@ -477,6 +478,9 @@ impl DecoderData {
                 )
             })
         })?;
+        // 底层 seek 已移动 reader：即使随后检查到请求取消，也不能再回放旧位置的缓存帧。
+        self.primed_chunk = None;
+        self.seeked_to_end = false;
         if is_cancelled() {
             return Err("decoder seek cancelled".to_string());
         }
@@ -491,7 +495,15 @@ impl DecoderData {
 
     /// 校验分轨候选并保留首段 PCM，避免丢弃首帧或为校验重复打开。
     pub(crate) fn prime_stem(&mut self) -> Result<(), String> {
-        let chunk = prime_stem_with(|| self.read_chunk())?;
+        let interrupt = Arc::clone(&self.interrupt);
+        let budget = self
+            .input_timing
+            .as_ref()
+            .map(|timing| timing.budget.clone());
+        let chunk = prime_stem_with(
+            || self.read_chunk(),
+            || check_prime_continue(&interrupt, budget.as_deref()),
+        )?;
         self.primed_chunk = Some(chunk);
         Ok(())
     }
@@ -3313,33 +3325,99 @@ mod tests {
             Some(switch_test_chunk(0.0, 0)),
             Some(switch_test_chunk(0.02, 256)),
         ]);
-        let primed = prime_stem_with(|| Ok(queue.pop_front().flatten())).unwrap();
+        let primed = prime_stem_with(|| Ok(queue.pop_front().flatten()), || Ok(())).unwrap();
         assert_eq!(primed.frames, 256);
         assert_eq!(primed.pts_secs, Some(0.02));
 
         let mut empty_only = std::collections::VecDeque::from([Some(switch_test_chunk(0.0, 0))]);
-        let err = prime_stem_with(|| Ok(empty_only.pop_front().flatten())).unwrap_err();
+        let err = prime_stem_with(|| Ok(empty_only.pop_front().flatten()), || Ok(())).unwrap_err();
         assert!(err.contains("no playable PCM"));
     }
 
     #[test]
-    fn seek_and_measure_clears_primed_chunk_when_seek_fails_or_cancels() {
+    fn prime_stem_checks_cancellation_and_startup_budget_between_empty_chunks() {
+        // 持续产出 0 帧 chunk 时每轮迭代都检查兜底，达到上限立即返回而不是无限空转
+        let mut reads = 0usize;
+        let mut checks = 0usize;
+        let err = prime_stem_with(
+            || {
+                reads += 1;
+                Ok(Some(switch_test_chunk(0.0, 0)))
+            },
+            || {
+                checks += 1;
+                if checks >= 3 {
+                    Err("stop after repeated empty chunks".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "stop after repeated empty chunks");
+        assert_eq!((reads, checks), (2, 3));
+
+        // 取消与启动预算耗尽分别返回对应错误
+        let interrupt = AtomicBool::new(false);
+        let expired_timing = crate::input_timing::InputTiming::new(None, Duration::ZERO);
+        assert!(
+            check_prime_continue(&interrupt, Some(&expired_timing.budget))
+                .unwrap_err()
+                .contains("startup network budget")
+        );
+        interrupt.store(true, Ordering::Release);
+        let active_timing = crate::input_timing::InputTiming::new(None, Duration::from_secs(60));
+        assert_eq!(
+            check_prime_continue(&interrupt, Some(&active_timing.budget)).unwrap_err(),
+            "stem preparation cancelled"
+        );
+
+        // 真实解码器在首帧读取前取消：prime_stem 直接失败且不消费 reader，解除后首段 PCM 仍完整
         let _guard = crate::TEST_RUNTIME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let seed_primed = |decoder: &mut DecoderData| {
-            decoder.primed_chunk = Some(switch_test_chunk(0.0, 256));
-            decoder.pending_playback_restart_position = None;
-        };
+        let mut decoder = source_switch_decoder();
+        decoder.interrupt.store(true, Ordering::Release);
+        assert_eq!(
+            decoder.prime_stem().unwrap_err(),
+            "stem preparation cancelled"
+        );
+        decoder.interrupt.store(false, Ordering::Release);
+        decoder.prime_stem().unwrap();
+        let first = decoder.decode_next_chunk().unwrap().unwrap();
+        let expected = source_switch_decoder()
+            .decode_next_chunk()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, expected);
+    }
 
-        // 1. 入口即取消：不触发底层 seek，也必须丢弃旧位置的 primed_chunk
+    #[test]
+    fn cancelled_or_failed_seek_preserves_primed_pcm_continuity() {
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let drain = |decoder: &mut DecoderData| {
+            let mut chunks = Vec::new();
+            while let Some(chunk) = decoder.decode_next_chunk().unwrap() {
+                chunks.push(chunk);
+            }
+            chunks
+        };
+        let mut baseline_decoder = source_switch_decoder();
+        let baseline = drain(&mut baseline_decoder);
+        assert!(baseline.len() > 1, "测试素材应包含多段 PCM 以覆盖跳帧场景");
+        let total_baseline_frames: usize = baseline.iter().map(|chunk| chunk.frames).sum();
+
+        // 1. 入口即取消：reader 未移动，保留 primed_chunk，后续 decode_next_chunk 不丢首段也不重复
         let mut decoder = source_switch_decoder();
         decoder.duration = None;
-        seed_primed(&mut decoder);
+        decoder.prime_stem().unwrap();
+        decoder.pending_playback_restart_position = Some(3.25);
         let mut seek_calls = Vec::new();
         let cancelled = decoder.seek_and_measure_with(
             60.0,
-            false,
+            true,
             || true,
             |_, _, mode| {
                 seek_calls.push(matches!(mode, SeekMode::Accurate));
@@ -3348,16 +3426,22 @@ mod tests {
         );
         assert!(cancelled.unwrap_err().contains("cancelled"));
         assert!(seek_calls.is_empty(), "入口已取消时不应再调用底层 seek");
-        assert!(
-            decoder.primed_chunk.is_none(),
-            "入口取消时不能残留旧位置的 primed_chunk"
+        assert_eq!(decoder.pending_playback_restart_position, Some(3.25));
+        let after_cancel = drain(&mut decoder);
+        assert_eq!(after_cancel, baseline, "入口取消后首段 PCM 必须完整保留");
+        assert_eq!(
+            after_cancel.iter().map(|chunk| chunk.frames).sum::<usize>(),
+            total_baseline_frames
         );
 
-        // 2. accurate 与 coarse 均失败：提前 ? 返回时 primed_chunk 已清空，且错误包含两级失败原因
-        seed_primed(&mut decoder);
+        // 2. accurate 与 coarse 均失败（未移动 reader）：保留 primed_chunk 与已有 restart 标记
+        let mut failed_decoder = source_switch_decoder();
+        failed_decoder.duration = None;
+        failed_decoder.prime_stem().unwrap();
+        failed_decoder.pending_playback_restart_position = Some(4.5);
         let mut modes = Vec::new();
-        let failed = decoder.seek_and_measure_with(
-            60.0,
+        let failed = failed_decoder.seek_and_measure_with(
+            0.5,
             true,
             || false,
             |_, _, mode| {
@@ -3371,16 +3455,27 @@ mod tests {
         );
         let message = failed.unwrap_err();
         assert!(message.contains("mock accurate failed") && message.contains("mock coarse failed"));
-        assert_eq!(modes, vec![true, false], "accurate 失败后应回退 coarse seek");
-        assert!(decoder.primed_chunk.is_none());
-        assert_eq!(decoder.pending_playback_restart_position, None);
+        assert_eq!(
+            modes,
+            vec![true, false],
+            "accurate 失败后应回退 coarse seek"
+        );
+        assert_eq!(failed_decoder.pending_playback_restart_position, Some(4.5));
+        assert_eq!(
+            drain(&mut failed_decoder),
+            baseline,
+            "两级 seek 均失败且 reader 未移动时首段 PCM 不得丢失"
+        );
 
-        // 3. accurate 失败且请求已取消：不再回退 coarse，按取消报错并清空 primed_chunk
-        seed_primed(&mut decoder);
+        // 3. accurate 失败且请求在过程中取消（未回退 coarse、reader 未移动）：同样保留首段
+        let mut interrupted_decoder = source_switch_decoder();
+        interrupted_decoder.duration = None;
+        interrupted_decoder.prime_stem().unwrap();
+        interrupted_decoder.pending_playback_restart_position = Some(5.5);
         let cancel_checks = std::cell::Cell::new(0);
         let mut cancel_seek_count = 0;
-        let interrupted = decoder.seek_and_measure_with(
-            60.0,
+        let interrupted = interrupted_decoder.seek_and_measure_with(
+            0.5,
             false,
             || {
                 cancel_checks.set(cancel_checks.get() + 1);
@@ -3393,35 +3488,68 @@ mod tests {
         );
         assert!(interrupted.unwrap_err().contains("cancelled"));
         assert_eq!(cancel_seek_count, 1, "请求取消时不应继续 coarse seek");
-        assert!(decoder.primed_chunk.is_none());
+        assert_eq!(
+            interrupted_decoder.pending_playback_restart_position,
+            Some(5.5)
+        );
+        assert_eq!(drain(&mut interrupted_decoder), baseline);
 
-        // 4. accurate 失败、coarse 回退成功：正常完成且同样丢弃旧 primed_chunk
-        seed_primed(&mut decoder);
+        // 4. 底层 seek 已移动 reader 后紧接取消：必须丢弃旧缓存帧，不能回放旧位置首段
+        let mut moved_decoder = source_switch_decoder();
+        moved_decoder.duration = None;
+        moved_decoder.prime_stem().unwrap();
+        moved_decoder.pending_playback_restart_position = Some(6.5);
+        let moved_checks = std::cell::Cell::new(0);
+        let moved_cancel = moved_decoder.seek_and_measure_with(
+            1.0,
+            false,
+            || {
+                moved_checks.set(moved_checks.get() + 1);
+                moved_checks.get() > 1
+            },
+            |reader, target, mode| reader.seek(target, mode),
+        );
+        assert!(moved_cancel.unwrap_err().contains("cancelled"));
+        assert!(moved_decoder.primed_chunk.is_none());
+        assert_eq!(moved_decoder.pending_playback_restart_position, Some(6.5));
+        let after_moved_cancel = moved_decoder.decode_next_chunk().unwrap().unwrap();
+        assert_ne!(after_moved_cancel.pts_secs, baseline[0].pts_secs);
+
+        // 5. accurate 失败、coarse 实际定位成功：正常完成且丢弃旧 primed_chunk
+        let mut fallback_decoder = source_switch_decoder();
+        fallback_decoder.duration = None;
+        fallback_decoder.prime_stem().unwrap();
         let mut fallback_modes = Vec::new();
-        let recovered = decoder.seek_and_measure_with(
-            60.0,
+        let recovered = fallback_decoder.seek_and_measure_with(
+            1.0,
             true,
             || false,
-            |_, _, mode| {
+            |reader, target, mode| {
                 let accurate = matches!(mode, SeekMode::Accurate);
                 fallback_modes.push(accurate);
                 if accurate {
                     Err("mock accurate failed".to_string())
                 } else {
-                    Ok(())
+                    reader.seek(target, mode).map_err(|err| err.to_string())
                 }
             },
         );
         assert!(recovered.is_ok());
         assert_eq!(fallback_modes, vec![true, false]);
-        assert!(decoder.primed_chunk.is_none());
-        assert!(!decoder.seeked_to_end);
+        assert!(fallback_decoder.primed_chunk.is_none());
+        assert!(!fallback_decoder.seeked_to_end);
+        assert_eq!(
+            fallback_decoder.pending_playback_restart_position,
+            Some(1.0)
+        );
 
-        // 5. seek 到末尾分支：清空 primed_chunk 且不触发底层 seek
-        decoder.duration = Some(Duration::from_secs(100));
-        seed_primed(&mut decoder);
+        // 6. seek 到末尾分支：进入终止态、清空 primed_chunk 且不触发底层 seek
+        let mut end_decoder = source_switch_decoder();
+        end_decoder.prime_stem().unwrap();
+        end_decoder.duration = Some(Duration::from_secs(100));
+        end_decoder.pending_playback_restart_position = Some(7.0);
         let mut end_seek_count = 0;
-        let to_end = decoder.seek_and_measure_with(
+        let to_end = end_decoder.seek_and_measure_with(
             100.0,
             false,
             || false,
@@ -3432,16 +3560,22 @@ mod tests {
         );
         assert!(to_end.is_ok());
         assert_eq!(end_seek_count, 0);
-        assert!(decoder.seeked_to_end);
-        assert!(decoder.primed_chunk.is_none());
+        assert!(end_decoder.seeked_to_end);
+        assert!(end_decoder.primed_chunk.is_none());
+        assert_eq!(end_decoder.pending_playback_restart_position, None);
     }
 }
 
-fn prime_stem_with<F>(mut read_chunk: F) -> Result<DecodedAudioChunk, String>
+fn prime_stem_with<F, C>(
+    mut read_chunk: F,
+    mut check_continue: C,
+) -> Result<DecodedAudioChunk, String>
 where
     F: FnMut() -> Result<Option<DecodedAudioChunk>, String>,
+    C: FnMut() -> Result<(), String>,
 {
     loop {
+        check_continue()?;
         let Some(chunk) = read_chunk()? else {
             return Err("stem has no playable PCM".to_string());
         };
@@ -3449,6 +3583,19 @@ where
             return Ok(chunk);
         }
     }
+}
+
+fn check_prime_continue(
+    interrupt: &AtomicBool,
+    budget: Option<&ffmpeg_audio::core::http_startup::HttpStartupBudget>,
+) -> Result<(), String> {
+    if interrupt.load(Ordering::Acquire) {
+        return Err("stem preparation cancelled".to_string());
+    }
+    if budget.is_some_and(|budget| budget.active() && budget.remaining().is_zero()) {
+        return Err(crate::input_timing::STARTUP_BUDGET_EXHAUSTED.to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn emit_decode_error(shared: &SharedAudio, message: String) {

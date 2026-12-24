@@ -63,22 +63,7 @@ test('non-song favorite tab badges share loaded and non-zero visibility rules', 
   assert.ok(!tabsBlock.includes(':count="musicAlbums.length"'));
   assert.ok(!tabsBlock.includes(':count="audiobookAlbums.length"'));
 
-  // 专辑/有声的 loaded 必须等首轮类别回查落定，并在换账号时重置
-  assert.match(
-    source,
-    /albumsBadgeLoaded = computed\([\s\S]*?albumsListLoaded\.value[\s\S]*?albumCategoriesSettled\.value[\s\S]*?!albumCategoriesLoading\.value/,
-  );
-  assert.ok(
-    source.includes(
-      'if (generation === albumCategoriesGeneration) albumCategoriesSettled.value = true;',
-    ),
-  );
-  assert.ok(
-    source.includes('albumCategoriesSettled.value = false;\n  albumsListLoaded.value = false;'),
-  );
-  assert.ok(
-    source.includes(
-      'if (generation === refreshGeneration) {\n      routeRefreshLoading.value = false;\n      albumsListLoaded.value = true;',
-    ),
-  );
+  // 专辑/有声的首轮落定与增量补查行为由 useFavoriteAlbumCategories 行为测试覆盖，
+  // 这里仅核对组件绑定到统一徽标就绪状态
+  assert.ok(source.includes('albumsBadgeLoaded,'), '专辑与有声徽标应共用 albumsBadgeLoaded');
 });

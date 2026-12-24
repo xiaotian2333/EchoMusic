@@ -60,6 +60,7 @@ import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import Button from '@/components/ui/Button.vue';
 import { useScrollContainer } from '@/composables/usePageScroll';
 import { useStickyTabsLayout } from '@/composables/useStickyTabsLayout';
+import { useFavoriteAlbumCategories } from '@/composables/useFavoriteAlbumCategories';
 import {
   iconCurrentLocation,
   iconHeart,
@@ -454,80 +455,22 @@ const favoritedAlbums = computed(() =>
   playlistStore.userPlaylists.filter((playlist) => playlist.source === 2),
 );
 
-// 收藏列表接口不返回专辑类别，只能按专辑 ID 回查：只有明确的 '2' 才算有声，
-// '1'、'0'（混合）和查不到的都按音乐专辑
-const albumCategories = ref<Record<string, '1' | '2'>>({});
-const albumCategoriesLoading = ref(false);
-// 首轮类别回查是否已落定（无待回查或回查结束均视为 true），避免专辑/有声徽标在回查后二次跳变
-const albumCategoriesSettled = ref(false);
-const albumsListLoaded = ref(false);
-let albumCategoriesGeneration = 0;
-
-type AlbumLike = { listCreateListid?: unknown; id?: unknown };
-
-const albumCategoryKey = (album: AlbumLike) => String(album.listCreateListid ?? album.id);
-
-// 只有明确的 '2' 才归有声：还没回查到、接口不可用、值为 '1' 或 '0'（混合）都按音乐专辑，
-// 宁可让有声留在专辑 tab，也不把普通专辑错塞进有声 tab
-const isAudiobookAlbum = (album: AlbumLike) =>
-  albumCategories.value[albumCategoryKey(album)] === '2';
-
-const fetchMissingAlbumCategories = async () => {
-  if (albumCategoriesLoading.value) return;
-  const generation = albumCategoriesGeneration;
-  const missingIds = () =>
-    Array.from(
-      new Set(
-        favoritedAlbums.value
-          .map((album) => albumCategoryKey(album))
-          .filter((id) => id.length > 0 && albumCategories.value[id] === undefined),
-      ),
-    );
-  const ids = missingIds();
-  if (!ids.length) {
-    albumCategoriesSettled.value = true;
-    return;
-  }
-  albumCategoriesLoading.value = true;
-  let fetched = false;
-  try {
-    const categories = await getAlbumCategories(ids);
-    if (generation !== albumCategoriesGeneration) return;
-    const next = { ...albumCategories.value };
-    for (const id of ids) next[id] = categories.get(id) === '2' ? '2' : '1';
-    albumCategories.value = next;
-    fetched = true;
-  } catch {
-    // 回查失败时类别保持未知，收藏页按音乐专辑展示，不阻塞列表
-  } finally {
-    // 换账号时 generation 已经变了，这里也要放开：否则 loading 一直挂着，
-    // 新账号的收藏永远补查不到类别。
-    albumCategoriesLoading.value = false;
-    if (generation === albumCategoriesGeneration) albumCategoriesSettled.value = true;
-  }
-  // 请求进行期间新收藏的专辑不在这次 ids 里：成功后再补一轮（失败不重试，
-  // 等列表下次变化再触发，避免接口挂掉时空转）。
-  if (fetched && generation === albumCategoriesGeneration) {
-    void fetchMissingAlbumCategories();
-  }
-};
-
-// 收藏列表变化（首次加载、刷新、切换账号）时补齐尚未回查的类别
-watch(
-  () => favoritedAlbums.value.map((album) => albumCategoryKey(album)).join(','),
-  () => {
-    void fetchMissingAlbumCategories();
-  },
-  { immediate: true },
-);
+const {
+  albumCategoriesLoading,
+  albumsBadgeLoaded,
+  albumCategoryKey,
+  isAudiobookAlbum,
+  fetchMissingAlbumCategories,
+  markAlbumsListLoaded,
+  resetAlbumCategories,
+} = useFavoriteAlbumCategories({
+  albums: favoritedAlbums,
+  fetchCategories: getAlbumCategories,
+});
 
 const audiobookAlbums = computed(() => favoritedAlbums.value.filter(isAudiobookAlbum));
 const musicAlbums = computed(() =>
   favoritedAlbums.value.filter((album) => !isAudiobookAlbum(album)),
-);
-// 专辑/有声徽标须等收藏列表拉取完成且首轮类别回查落定后再显示，防止先显 0 或归类跳变
-const albumsBadgeLoaded = computed(
-  () => albumsListLoaded.value && albumCategoriesSettled.value && !albumCategoriesLoading.value,
 );
 
 // 非歌曲页签统一口径：未加载完成或数量为 0 均传 undefined（保留槽宽、不冒灰底 0 徽章）。
@@ -967,7 +910,7 @@ const refreshFavorites = async () => {
   } finally {
     if (generation === refreshGeneration) {
       routeRefreshLoading.value = false;
-      albumsListLoaded.value = true;
+      markAlbumsListLoaded();
     }
   }
 };
@@ -1015,10 +958,7 @@ onUnmounted(() => {
 watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
   closeClassificationDialog();
   accountGeneration += 1;
-  albumCategoriesGeneration += 1;
-  albumCategories.value = {};
-  albumCategoriesSettled.value = false;
-  albumsListLoaded.value = false;
+  resetAlbumCategories();
   if (!loggedIn) {
     resetFollowed();
     resetVideos();

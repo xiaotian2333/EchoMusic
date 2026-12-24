@@ -33,6 +33,20 @@ export const createFavoriteClassificationWorker = (fallback?: ClassifyTask) => {
     pending.clear();
   };
 
+  // 在微任务中执行降级函数：同时兜住同步 throw 与异步拒绝，单个任务失败不影响其它任务结算
+  const settleFallback = (
+    fallbackRun: (() => Promise<ClassificationResult>) | null,
+    onFulfilled: (result: ClassificationResult) => void,
+    onRejected: (error: Error) => void,
+    error?: unknown,
+  ) => {
+    if (fallbackRun) {
+      Promise.resolve().then(fallbackRun).then(onFulfilled, onRejected);
+    } else {
+      onRejected(error instanceof Error ? error : new Error('智能分类后台服务异常，请重试'));
+    }
+  };
+
   // Worker 加载/运行异常（区别于主动取消）：销毁故障实例，优先降级主线程同步整理
   const handleWorkerFailure = () => {
     worker?.terminate();
@@ -40,11 +54,7 @@ export const createFavoriteClassificationWorker = (fallback?: ClassifyTask) => {
     const tasks = Array.from(pending.values());
     pending.clear();
     for (const task of tasks) {
-      if (task.fallbackRun) {
-        task.fallbackRun().then(task.resolve, task.reject);
-      } else {
-        task.reject(new Error('智能分类后台服务异常，请重试'));
-      }
+      settleFallback(task.fallbackRun, task.resolve, task.reject);
     }
   };
 
@@ -102,11 +112,7 @@ export const createFavoriteClassificationWorker = (fallback?: ClassifyTask) => {
         if (taskId !== undefined) pending.delete(taskId);
         // 构造或 postMessage 异常时终止故障 Worker，并统一结算其它在途任务，避免旧 Promise 永久挂起。
         handleWorkerFailure();
-        if (fallbackRun) {
-          fallbackRun().then(resolve, reject);
-        } else {
-          reject(error instanceof Error ? error : new Error('智能分类后台服务异常，请重试'));
-        }
+        settleFallback(fallbackRun, resolve, reject, error);
       }
     });
 

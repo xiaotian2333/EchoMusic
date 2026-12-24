@@ -225,3 +225,96 @@ test('多任务排队时 postMessage 抛错终止 Worker 并结算全部在途�
   assert.equal((await failed).selectedKey, 'fb:999');
   fallbackRuntime.dispose();
 });
+
+const withTimeout = (promise, ms = 500) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Promise 未在限定时间内结算')), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+
+test('降级任务 fallback 同步抛错时所有排队任务仍在有限时间内独立结算', async () => {
+  // 1. postMessage 在第 3 个任务抛错，第 2 个任务（已在 pending 中）fallback 同步 throw
+  const instances = [];
+  class MixedFailureWorker {
+    terminated = false;
+    constructor() {
+      instances.push(this);
+    }
+    postMessage(value) {
+      if (value.nowSeconds === 3) throw new Error('第 3 个任务克隆失败');
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+  const module = { exports: {} };
+  new Function('module', 'exports', 'Worker', code)(module, module.exports, MixedFailureWorker);
+  const runtime = module.exports.createFavoriteClassificationWorker(
+    (_source, _def, _facts, _key, nowSeconds) => {
+      if (nowSeconds === 2) throw new Error('第 2 个任务降级同步失败');
+      return { ...result(), selectedKey: `fb:${nowSeconds}` };
+    },
+  );
+  const tasks = [
+    runtime.classify([], {}, new Map(), '', 1),
+    runtime.classify([], {}, new Map(), '', 2),
+    runtime.classify([], {}, new Map(), '', 3),
+  ];
+  const settled = await withTimeout(Promise.allSettled(tasks));
+  assert.deepEqual(
+    settled.map((item) => item.status),
+    ['fulfilled', 'rejected', 'fulfilled'],
+    '三个任务都必须结算，不能永久 pending',
+  );
+  assert.equal(settled[0].value.selectedKey, 'fb:1');
+  assert.equal(settled[1].reason.message, '第 2 个任务降级同步失败');
+  assert.equal(settled[2].value.selectedKey, 'fb:3', '新任务不能被其它任务的 fallback 错误 reject');
+  assert.equal(instances[0].terminated, true, '故障 Worker 应已终止');
+  runtime.dispose();
+
+  // 2. Worker onerror 直接触发故障降级：中间任务同步抛错也不影响前后任务
+  const onerrorInstances = [];
+  class CrashWorker {
+    constructor() {
+      onerrorInstances.push(this);
+    }
+    postMessage() {}
+    terminate() {}
+  }
+  const onerrorModule = { exports: {} };
+  new Function('module', 'exports', 'Worker', code)(
+    onerrorModule,
+    onerrorModule.exports,
+    CrashWorker,
+  );
+  const onerrorRuntime = onerrorModule.exports.createFavoriteClassificationWorker(
+    (_source, _def, _facts, _key, nowSeconds) => {
+      if (nowSeconds === 20) throw new Error('中间任务降级异常');
+      return { ...result(), selectedKey: `err-fb:${nowSeconds}` };
+    },
+  );
+  const crashTasks = [
+    onerrorRuntime.classify([], {}, new Map(), '', 10),
+    onerrorRuntime.classify([], {}, new Map(), '', 20),
+    onerrorRuntime.classify([], {}, new Map(), '', 30),
+  ];
+  onerrorInstances[0].onerror();
+  const crashSettled = await withTimeout(Promise.allSettled(crashTasks));
+  assert.deepEqual(
+    crashSettled.map((item) => item.status),
+    ['fulfilled', 'rejected', 'fulfilled'],
+  );
+  assert.equal(crashSettled[0].value.selectedKey, 'err-fb:10');
+  assert.equal(crashSettled[1].reason.message, '中间任务降级异常');
+  assert.equal(crashSettled[2].value.selectedKey, 'err-fb:30');
+  onerrorRuntime.dispose();
+});

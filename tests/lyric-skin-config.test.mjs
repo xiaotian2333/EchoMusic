@@ -416,3 +416,57 @@ test('KTV 字色公共解析与全量字段校验', () => {
     undefined,
   );
 });
+
+test('validateKtvSettings 与规范化数值语义一致：undefined 回退默认、null 不误判为 0', () => {
+  for (const key of [
+    'videoQuality',
+    'fontScale',
+    'fontWeightIndex',
+    'lineSpacingScale',
+    'secondarySpacingScale',
+    'wordFadeWidth',
+  ]) {
+    assert.equal(
+      config.validateKtvSettings({ [key]: undefined }).errors,
+      undefined,
+      `${key}: undefined 应跳过校验`,
+    );
+    for (const invalid of [null, '', '   ', false, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.ok(
+        config.validateKtvSettings({ [key]: invalid }).errors?.length,
+        `${key}: ${String(invalid)} 不应被 Number() 强转为合法数值`,
+      );
+    }
+  }
+
+  const useLyricSkin = loadUseLyricSkin();
+  settingStore.lyricsPageSkinConfigs = {};
+  const handle = useLyricSkin('host:ktv', config.LYRIC_SKIN_KTV_DEFAULTS, {
+    validate: config.validateKtvSettings,
+  });
+  assert.equal(handle.patch({ fontScale: 1.2, fontWeightIndex: 3 }).ok, true);
+
+  const undefinedPatch = handle.patch({
+    fontScale: undefined,
+    videoQuality: undefined,
+    fontWeightIndex: undefined,
+  });
+  assert.equal(undefinedPatch.ok, true);
+  assert.equal(handle.settings.value.fontScale, config.LYRIC_SKIN_KTV_DEFAULTS.fontScale);
+  assert.equal(handle.settings.value.videoQuality, config.LYRIC_SKIN_KTV_DEFAULTS.videoQuality);
+  assert.equal(
+    handle.settings.value.fontWeightIndex,
+    config.LYRIC_SKIN_KTV_DEFAULTS.fontWeightIndex,
+  );
+
+  const beforeNull = settingStore.lyricsPageSkinConfigs['host:ktv'];
+  const nullPatch = handle.patch({ fontWeightIndex: null });
+  assert.equal(nullPatch.ok, false, 'null 字重不能被当作 0 通过校验');
+  assert.equal(settingStore.lyricsPageSkinConfigs['host:ktv'], beforeNull);
+  assert.equal(
+    handle.settings.value.fontWeightIndex,
+    config.LYRIC_SKIN_KTV_DEFAULTS.fontWeightIndex,
+  );
+  assert.equal(handle.patch({ videoQuality: '2', fontScale: '1.1' }).ok, true);
+  settingStore.lyricsPageSkinConfigs = {};
+});

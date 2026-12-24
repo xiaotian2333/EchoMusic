@@ -226,34 +226,47 @@ export const KTV_VIDEO_FIT_OPTIONS: { label: string; value: number }[] = [
 ];
 
 export function validateKtvSettings(values: Record<string, unknown>) {
-  const quality = Number(values.videoQuality);
-  const fontScale = Number(values.fontScale);
   let errors: string[] | undefined;
-  if (!Number.isInteger(quality) || quality < 1 || quality > 4) {
-    errors = ['视频清晰度无效'];
-  } else if (!Number.isFinite(fontScale) || fontScale < 0.7 || fontScale > 1.4) {
-    errors = ['歌词字号需在 70%~140% 之间'];
-  } else if (values.fontWeightIndex !== undefined) {
-    const weightIndex = Number(values.fontWeightIndex);
-    if (!Number.isInteger(weightIndex) || weightIndex < 0 || weightIndex > 8) {
+  // 数值字段与 normalizeLyricSkinSettings 对齐：undefined 跳过校验并由规范化回退默认值；
+  // null/空串/布尔值等不经 Number() 强转为 0，统一交给 parseFiniteNumber 解析。
+  if (values.videoQuality !== undefined) {
+    const quality = parseFiniteNumber(values.videoQuality);
+    if (quality === null || !Number.isInteger(quality) || quality < 1 || quality > 4) {
+      errors = ['视频清晰度无效'];
+    }
+  }
+  if (!errors && values.fontScale !== undefined) {
+    const fontScale = parseFiniteNumber(values.fontScale);
+    if (fontScale === null || fontScale < 0.7 || fontScale > 1.4) {
+      errors = ['歌词字号需在 70%~140% 之间'];
+    }
+  }
+  if (!errors && values.fontWeightIndex !== undefined) {
+    const weightIndex = parseFiniteNumber(values.fontWeightIndex);
+    if (
+      weightIndex === null ||
+      !Number.isInteger(weightIndex) ||
+      weightIndex < 0 ||
+      weightIndex > 8
+    ) {
       errors = ['歌词字重无效'];
     }
   }
   if (!errors && values.lineSpacingScale !== undefined) {
-    const spacing = Number(values.lineSpacingScale);
-    if (!Number.isFinite(spacing) || spacing < 0.5 || spacing > 2) {
+    const spacing = parseFiniteNumber(values.lineSpacingScale);
+    if (spacing === null || spacing < 0.5 || spacing > 2) {
       errors = ['行间距需在 50%~200% 之间'];
     }
   }
   if (!errors && values.secondarySpacingScale !== undefined) {
-    const secondarySpacing = Number(values.secondarySpacingScale);
-    if (!Number.isFinite(secondarySpacing) || secondarySpacing < 0 || secondarySpacing > 2) {
+    const secondarySpacing = parseFiniteNumber(values.secondarySpacingScale);
+    if (secondarySpacing === null || secondarySpacing < 0 || secondarySpacing > 2) {
       errors = ['副行间距需在 0%~200% 之间'];
     }
   }
   if (!errors && values.wordFadeWidth !== undefined) {
-    const fade = Number(values.wordFadeWidth);
-    if (!Number.isFinite(fade) || fade < 0.05 || fade > 1) {
+    const fade = parseFiniteNumber(values.wordFadeWidth);
+    if (fade === null || fade < 0.05 || fade > 1) {
       errors = ['渐变宽度需在 0.05~1 之间'];
     }
   }
