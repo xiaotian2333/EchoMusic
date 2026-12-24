@@ -139,9 +139,10 @@ test('engine 换源后未上报新能力前回落 unknown，不残留直播判�
 });
 
 // ── store 层：seek 门禁与 resume 重新加入 ──
-function playbackFixture({ live }) {
+function playbackFixture({ live, seekDisabledReason = null }) {
   const engineCalls = [];
   const resolverCalls = [];
+  const toastMessages = [];
   const engine = {
     // 换源/预加载/媒体会话等本路径用不到的成员给宽松实现，缺方法在迭代中按需补。
     source: 'https://example.com/live.m3u8',
@@ -239,7 +240,9 @@ function playbackFixture({ live }) {
     },
     '../playlist/helpers': { toRawSong: (track) => track, toRawSongList: (list) => [...list] },
     '../historyStore': { useHistoryStore: () => ({ recordPlay: () => {} }) },
-    '../toast': { useToastStore: () => ({}) },
+    '../toast': {
+      useToastStore: () => ({ show: (msg, type, ms) => toastMessages.push([msg, type, ms]) }),
+    },
   };
   const mocks = {
     '@/utils/logger': logger,
@@ -341,8 +344,16 @@ function playbackFixture({ live }) {
     { resetHistoryUploadState: () => {} }, // historyManager
     () => {}, // showPlaybackNotice
     () => {}, // clearPlaybackNotice
+    undefined, // handleOutputDeviceError
+    undefined, // onGaplessTrackEnded
+    undefined, // onPlaybackStopped
+    undefined, // onDomainAffinityFailure
+    undefined, // abLoop
+    undefined, // getOutputProtocol
+    () => seekDisabledReason, // getSeekDisabledReason
   );
-  return { state, manager, engineCalls, resolverCalls, playlistStore };
+  // 追加第 14/15 个可选参数需要直接调用带完整参数的版本（上方已用 10 参调用）：
+  return { state, manager, engineCalls, resolverCalls, playlistStore, toastMessages };
 }
 
 test('直播流暂停恢复走重新加入，不触引擎恢复', async () => {
@@ -430,4 +441,60 @@ test('fileLoaded 处理器只保留一个 gapless 激活调用且其分支消费
       gaplessBranch.includes('if (isCurrentSourceEvent()) applySourceCapabilities();'),
     'gapless 分支内必须紧跟能力采纳（gapless 提交不经过 bindNativeTrackLoad）',
   );
+});
+
+test('公网直链输出不支持进度跳转：store 层拦截 seek 不发引擎命令并节流提示用户', async () => {
+  const reason = '公网直链模式不支持进度跳转';
+  const { manager, engineCalls, state, toastMessages } = playbackFixture({
+    live: false,
+    seekDisabledReason: reason,
+  });
+  state.duration = 240;
+  await manager.seek(30);
+  await manager.seek(45);
+  assert.equal(
+    engineCalls.some(([action]) => action === 'seek'),
+    false,
+    '不支持的 seek 不得调用 engine.seek，避免触发 player:seek IPC 报错日志',
+  );
+  assert.equal(state.seekTargetTime, null, '被拦截的 seek 不得修改当前播放目标');
+  assert.equal(toastMessages.length, 1, '连续拖动只弹出一条节流提示');
+  assert.deepEqual(toastMessages[0], [reason, 'info', 3000]);
+});
+
+test('useDeferredSeek disabled 时不进入拖动状态也不提交 seek', async () => {
+  const { useDeferredSeek } = compile(
+    '../src/renderer/composables/useDeferredSeek.ts',
+    {
+      vue: {
+        ref: (v) => ({ value: v }),
+        computed: (fn) => ({
+          get value() {
+            return fn();
+          },
+        }),
+        shallowRef: (v) => ({ value: v }),
+        onScopeDispose: () => {},
+      },
+    },
+    { addEventListener() {}, removeEventListener() {} },
+  );
+  let disabled = true;
+  const seeks = [];
+  const s = useDeferredSeek({
+    getCurrentTime: () => 10,
+    seek: (t) => seeks.push(t),
+    disabled: () => disabled,
+  });
+  s.handleStart();
+  s.handleValueUpdate([50]);
+  s.handleCommit([50]);
+  assert.equal(s.isDragging.value, false);
+  assert.deepEqual(seeks, []);
+
+  disabled = false;
+  s.handleStart();
+  assert.equal(s.isDragging.value, true);
+  s.handleCommit([50]);
+  assert.deepEqual(seeks, [50]);
 });

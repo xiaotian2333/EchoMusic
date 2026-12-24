@@ -31,7 +31,11 @@ export interface OutputSessionView {
   displayName: string;
   state: string;
   actualFormat: string | null;
-  capabilities?: { dsp?: boolean; relayed?: boolean };
+  capabilities?: {
+    dsp?: boolean;
+    relayed?: boolean;
+    seek?: 'by-time' | 'by-relative' | 'none';
+  };
 }
 
 interface OutputView {

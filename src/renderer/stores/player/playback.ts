@@ -131,6 +131,7 @@ export const createPlaybackManager = (
   onDomainAffinityFailure?: DomainAffinityFailureRecorder,
   abLoop?: { reset: () => void; isEnabled: () => boolean },
   getOutputProtocol?: () => string | undefined,
+  getSeekDisabledReason?: () => string | null,
 ) => {
   const recordCurrentDomainAffinityFailure = (error: unknown) => {
     if (
@@ -2345,10 +2346,21 @@ export const createPlaybackManager = (
     }
   };
 
+  let lastSeekBlockedToastAt = 0;
   const seek = (time: number): Promise<void> => {
     if (!Number.isFinite(time)) return Promise.resolve();
     // 直播流时间轴不可 seek，直接忽略（引擎层同样有门禁）
     if (state.isLiveStream) return Promise.resolve();
+    const seekDisabledReason = getSeekDisabledReason?.() ?? null;
+    if (seekDisabledReason) {
+      // 不调用 engine.seek，避免向主进程发送必败的 player:seek IPC 产生报错堆栈；给 UI 节流提示。
+      const now = Date.now();
+      if (now - lastSeekBlockedToastAt >= 2500) {
+        lastSeekBlockedToastAt = now;
+        useToastStore().show(seekDisabledReason, 'info', 3000);
+      }
+      return Promise.resolve();
+    }
     const reattachStems = Boolean(stemPreparation);
     cancelStemMixPreparation();
     fmAdvanceId++;

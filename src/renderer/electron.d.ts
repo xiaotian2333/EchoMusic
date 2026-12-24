@@ -965,7 +965,11 @@ export interface IElectronAPI {
         displayName: string;
         state: string;
         actualFormat: string | null;
-        capabilities?: { dsp?: boolean; relayed?: boolean };
+        capabilities?: {
+          dsp?: boolean;
+          relayed?: boolean;
+          seek?: 'by-time' | 'by-relative' | 'none';
+        };
       } | null;
       targets?: Array<{
         targetId: string;

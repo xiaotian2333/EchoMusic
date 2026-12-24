@@ -1718,6 +1718,10 @@ export class OutputHost {
     if (this.shuttingDown) return Promise.resolve();
     if (this.airplayActive) return this.seekAirplay(time);
     if (!this.ownsTransport) return Promise.resolve();
+    // 不支持进度跳转的输出（如小米公网直链）在主进程兜底安全忽略，不抛错刷 IPC error 日志。
+    if (this.backend instanceof XiaomiBackend && this.backend.seekCapability === 'none') {
+      return Promise.resolve();
+    }
     return this.commands.run((generation) => this.seekBody(time, generation));
   }
 

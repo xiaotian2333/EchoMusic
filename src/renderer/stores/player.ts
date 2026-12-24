@@ -130,6 +130,22 @@ export const usePlayerStore = defineStore(
       const protocol = outputStore.snapshot?.protocol;
       return Boolean(protocol && protocol !== 'local');
     });
+    const seekDisabledReason = computed<string | null>(() => {
+      if (!isRemoteOutput.value) return null;
+      if (outputStore.snapshot?.capabilities?.seek !== 'none') return null;
+      return outputStore.snapshot?.protocol === 'xiaomi'
+        ? '公网直链模式不支持进度跳转'
+        : '当前投放设备不支持进度跳转';
+    });
+    // 同步播放器 isSeekable 状态供其他依赖（AB 循环等）使用；滑块门禁以 seekDisabledReason 为准。
+    watch(
+      [seekDisabledReason, () => state.awaitingTrackLoad, () => state.currentTrackId],
+      () => {
+        if (seekDisabledReason.value) state.isSeekable = false;
+        else if (!state.isLiveStream) state.isSeekable = true;
+      },
+      { immediate: true },
+    );
     watchPlaybackNoticeToasts(state, toastStore);
     // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
     setPluginFavoriteNoticeHandler((message, warning) => {
@@ -1017,6 +1033,7 @@ export const usePlayerStore = defineStore(
         isEnabled: () => state.abLoop.enabled,
       },
       () => outputStore.snapshot?.protocol,
+      () => seekDisabledReason.value,
     );
     const abLoopManager = createAbLoopController(state.abLoop, {
       getDurationMs: () => Math.max(0, Math.round(state.duration * 1000)),
@@ -2275,6 +2292,7 @@ export const usePlayerStore = defineStore(
     // Explicitly return state and actions to help TypeScript
     return {
       ...toRefs(state),
+      seekDisabledReason,
       startSleepTimer: sleepTimer.start,
       setSleepTimerAction: sleepTimer.setAction,
       cancelSleepTimer: sleepTimer.cancel,
