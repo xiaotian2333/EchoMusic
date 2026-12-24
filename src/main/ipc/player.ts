@@ -173,7 +173,7 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     async (_e, url: string, requestId?: number, startPosition?: number) => {
       const output = getOutputHost();
       if (output?.airplayActive) await output.prepareAirplayTrack();
-      if (output?.ownsTransport) return output.load(url, requestId);
+      if (output?.ownsTransport) return output.load(url, requestId, undefined, startPosition);
       return (await ref.current?.loadFile(url, requestId, startPosition)) ?? null;
     },
   );

@@ -291,6 +291,12 @@ test('AirPlay logs are wired before connect and output initialization does not d
       },
     },
     './airplayBonjourDiagnostics': {},
+    './xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener: noop,
+      }),
+    },
   });
   initOutputRuntime(() => null);
   initOutputRuntime(() => null);

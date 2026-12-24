@@ -64,8 +64,14 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/echo-sqlite-store
+          workspaces: |
+            native/echo-sqlite-store
+            native/echo-xiaomi-cast
 
       - name: Test echo-sqlite-store (Rust)
         working-directory: native/echo-sqlite-store
         run: cargo test --lib -- --test-threads=1
+
+      - name: Test echo-xiaomi-cast (Rust)
+        working-directory: native/echo-xiaomi-cast
+        run: cargo test --lib

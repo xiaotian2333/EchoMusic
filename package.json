@@ -211,6 +211,10 @@
       {
         "from": "native/echo-airplay/echo-airplay.node",
         "to": "native/echo-airplay.node"
+      },
+      {
+        "from": "native/echo-xiaomi-cast/echo-xiaomi-cast.node",
+        "to": "native/echo-xiaomi-cast.node"
       }
     ],
     "mac": {

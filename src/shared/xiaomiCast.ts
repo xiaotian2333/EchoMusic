@@ -1,0 +1,240 @@
+/**
+ * 小米音箱云端投放的共享契约与纯函数。
+ *
+ * 注意：本文件会被 `node --experimental-strip-types` 直接导入，只允许 `import type`，
+ * 不得新增运行时相对依赖，也不得 import electron / 原生模块。
+ */
+
+export type XiaomiAuthMode = 'qr' | 'passToken';
+
+export interface XiaomiDeviceInfo {
+  deviceId: string;
+  miotDid: string;
+  name: string;
+  hardware: string;
+  model: string;
+}
+
+/** 渲染层可见的登录状态：不包含 serviceToken / passToken / ssecurity。 */
+export interface XiaomiAuthStatus {
+  available: boolean;
+  loggedIn: boolean;
+  userId: string | null;
+  authMode: XiaomiAuthMode | null;
+  hasPassToken: boolean;
+  obtainedAt: number | null;
+  lockRemainingSec: number;
+  persistentStorage: boolean;
+  lastError: string | null;
+}
+
+export interface XiaomiQrStartResult {
+  ok: boolean;
+  sessionId?: string;
+  qrDataUrl?: string;
+  qrImageUrl?: string;
+  qrTips?: string;
+  error?: string;
+}
+
+export type XiaomiQrPollState = 'waiting' | 'expired' | 'failed' | 'confirmed';
+
+export interface XiaomiQrPollView {
+  state: XiaomiQrPollState;
+  message: string;
+  authStatus: XiaomiAuthStatus;
+}
+
+export interface XiaomiLoginViewResult {
+  ok: boolean;
+  error?: string;
+  lockRemainingSec?: number;
+  authStatus: XiaomiAuthStatus;
+}
+
+export type XiaomiDeliveryMode = 'auto' | 'direct' | 'relay';
+
+/** 隐藏的「更多选项」开发者偏好。 */
+export interface XiaomiCastPrefs {
+  /** 强制使用 player_play_url（兼容模式），忽略机型 music 白名单。 */
+  forceUrlApi: boolean;
+  /** 播放时点亮音箱「正在播放」灯 / 封面（audio_type=MUSIC / type=1）。 */
+  lightUp: boolean;
+  /** 音源投递方式：自动（公网直链优先）/ 公网直链 / 局域网中转。 */
+  deliveryMode: XiaomiDeliveryMode;
+}
+
+export const DEFAULT_XIAOMI_CAST_PREFS: XiaomiCastPrefs = {
+  forceUrlApi: false,
+  lightUp: false,
+  deliveryMode: 'auto',
+};
+
+export const XIAOMI_LOGIN_WINDOW_MS = 300_000;
+export const XIAOMI_LOGIN_MAX_FAILURES = 5;
+
+/** 与 Rust 侧 LoginGuard 同口径：窗口内失败 >= 5 次时返回距解锁的秒数。 */
+export function remainingLoginLockSeconds(failTimes: number[], nowMs: number): number {
+  const windowStart = nowMs - XIAOMI_LOGIN_WINDOW_MS;
+  const recent = failTimes
+    .filter((t) => Number.isFinite(t) && t > windowStart)
+    .sort((a, b) => a - b);
+  if (recent.length < XIAOMI_LOGIN_MAX_FAILURES) return 0;
+  return Math.max(0, Math.ceil((recent[0] + XIAOMI_LOGIN_WINDOW_MS - nowMs) / 1000));
+}
+
+/** 裁剪窗口外的历史失败记录，限制持久化体积。 */
+export function pruneLoginFailTimes(failTimes: number[], nowMs: number): number[] {
+  const windowStart = nowMs - XIAOMI_LOGIN_WINDOW_MS;
+  return failTimes.filter((t) => Number.isFinite(t) && t > windowStart);
+}
+
+function readCookieValue(raw: string, key: string): string {
+  const re = new RegExp(`(?:^|[;\\s])${key}=([^;\\s]+)`);
+  const match = re.exec(raw);
+  return match?.[1] ? match[1].trim().replace(/^["']|["']$/g, '') : '';
+}
+
+export type ParsedPassTokenInput =
+  { ok: true; userId: string; passToken: string } | { ok: false; error: string };
+
+/**
+ * 开发者 passToken 输入解析：
+ * - 支持分别填写 userId 与 passToken；
+ * - 也支持直接把浏览器 Cookie 串（含 `userId=...; passToken=...`）粘贴到 passToken 框。
+ */
+export function parsePassTokenInput(input: {
+  userId?: string;
+  passToken: string;
+}): ParsedPassTokenInput {
+  const rawToken = String(input?.passToken ?? '').trim();
+  const explicitUid = String(input?.userId ?? '').trim();
+  if (!rawToken) return { ok: false, error: '请输入 passToken' };
+
+  const isCookiePaste = /(?:^|[;\s])passToken=/.test(rawToken);
+  const passToken = isCookiePaste ? readCookieValue(rawToken, 'passToken') : rawToken;
+  const cookieUid = isCookiePaste ? readCookieValue(rawToken, 'userId') : '';
+  const userId = explicitUid || cookieUid;
+
+  if (!passToken) return { ok: false, error: '未能从 Cookie 中解析出 passToken' };
+  if (!userId)
+    return { ok: false, error: '请同时填写小米 userId，或直接粘贴包含 userId 的 Cookie' };
+  if (!/^\d+$/.test(userId)) return { ok: false, error: '小米 userId 格式不正确（应为数字）' };
+  return { ok: true, userId, passToken };
+}
+
+/** 按 CB 比例把跳转秒数换算成源文件字节偏移；无法估算或偏移越界时返回 null。 */
+export function computeByteOffsetForSeek(
+  positionSec: number,
+  durationSec: number | null | undefined,
+  totalBytes: number | null | undefined,
+): { offsetBytes: number; streamOffsetSec: number } | null {
+  if (
+    !Number.isFinite(positionSec) ||
+    durationSec == null ||
+    !Number.isFinite(durationSec) ||
+    durationSec <= 1 ||
+    totalBytes == null ||
+    !Number.isFinite(totalBytes) ||
+    totalBytes <= 0
+  ) {
+    return null;
+  }
+  const clampedSec = Math.max(0, Math.min(positionSec, Math.max(0, durationSec - 0.5)));
+  let offsetBytes = Math.floor((clampedSec / durationSec) * totalBytes);
+  if (offsetBytes < 0) offsetBytes = 0;
+  if (offsetBytes >= totalBytes) offsetBytes = Math.max(0, totalBytes - 1);
+  return { offsetBytes, streamOffsetSec: clampedSec };
+}
+
+export function isM3u8Url(url: string, mime?: string | null): boolean {
+  if (mime?.toLowerCase().includes('mpegurl')) return true;
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith('.m3u8');
+  } catch {
+    return /\.m3u8(\?|$)/i.test(url);
+  }
+}
+
+/** 判断 URL 是否为 MP3 文件（按路径扩展名，忽略 query 参数）。 */
+export function isMp3AudioUrl(url: string): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  const raw = url.trim();
+  const pathPart = (() => {
+    try {
+      return raw.includes('://') ? new URL(raw).pathname : raw.split(/[?#]/)[0];
+    } catch {
+      return raw.split(/[?#]/)[0];
+    }
+  })();
+  return pathPart.toLowerCase().endsWith('.mp3');
+}
+
+/** 小米音箱 MP3 音质候选：优先贴合原偏好，FLAC/蝰蛇等映射到 320，兜底 128。 */
+export function xiaomiMp3QualityCandidates(preferred?: string | null): Array<'128' | '320'> {
+  return preferred === '128' ? ['128', '320'] : ['320', '128'];
+}
+
+export interface XiaomiDeliveryChoice {
+  kind: 'direct' | 'relay';
+  /** kind 为 direct 时推给音箱的原始公网 URL。 */
+  url?: string;
+  /** 决策原因（供日志与诊断展示）。 */
+  reason: string;
+}
+
+const CREDENTIAL_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'x-auth-token',
+  'x-api-key',
+  'proxy-authorization',
+]);
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '::1' || h.startsWith('127.');
+}
+
+/**
+ * 决定音源推「公网原始 URL」还是「本机局域网中转 URL」给音箱。
+ * - 公网直链：音箱直接从互联网拉流，异地（非局域网）与同局域网都能播；
+ * - 局域网中转：本地文件、回环地址、需自定义鉴权头的源，或用户强制中转时使用，
+ *   只有与电脑同一局域网的音箱才能访问 192.168.x.x 中转地址。
+ */
+export function chooseXiaomiDeliveryMode(input: {
+  url: string;
+  headers?: Record<string, string> | null;
+  mode?: XiaomiDeliveryMode;
+}): XiaomiDeliveryChoice {
+  const mode = input.mode ?? 'auto';
+  const rawUrl = String(input.url ?? '').trim();
+
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    return { kind: 'relay', reason: '非 http(s) 本地/文件源需局域网中转' };
+  }
+  if (isLoopbackHostname(parsed.hostname)) {
+    return { kind: 'relay', reason: '回环地址仅本机可访问，需局域网中转' };
+  }
+
+  const hasCredentials = Object.entries(input.headers ?? {}).some(
+    ([key, value]) => CREDENTIAL_HEADERS.has(key.toLowerCase()) && String(value).trim() !== '',
+  );
+  if (hasCredentials) {
+    return { kind: 'relay', reason: '音源需鉴权请求头，音箱直拉无法携带，需局域网中转' };
+  }
+  if (mode === 'relay') {
+    return { kind: 'relay', reason: '已设置强制局域网中转' };
+  }
+  return {
+    kind: 'direct',
+    url: rawUrl,
+    reason: mode === 'direct' ? '已设置公网直链（异地模式）' : '公网链接可直达，直投原始 URL',
+  };
+}

@@ -130,6 +130,7 @@ export const createPlaybackManager = (
   onPlaybackStopped?: () => void,
   onDomainAffinityFailure?: DomainAffinityFailureRecorder,
   abLoop?: { reset: () => void; isEnabled: () => boolean },
+  getOutputProtocol?: () => string | undefined,
 ) => {
   const recordCurrentDomainAffinityFailure = (error: unknown) => {
     if (
@@ -401,6 +402,9 @@ export const createPlaybackManager = (
 
   const shouldLoadStemMix = (track?: Song | null) => {
     if (!settingStore.stemMixingEnabled) return false;
+    // 远端原曲投放（DLNA / 小米音箱）不走本机多轨解码，禁止解析/附加 .mkv 分轨。
+    const outputProtocol = getOutputProtocol?.() ?? 'local';
+    if (outputProtocol === 'dlna' || outputProtocol === 'xiaomi') return false;
     if (state.audioEffect !== 'none') return false;
     if (!track || track.source === 'cloud' || !track.hash) return false;
     return true;

@@ -36,6 +36,7 @@ import {
   type DlnaDescriptionFailure,
 } from './outputHost';
 import { runMacAirplayBonjourDiagnostics } from './airplayBonjourDiagnostics';
+import { getXiaomiRuntime } from './xiaomiRuntime';
 
 const nativeRequire = createRequire(path.join(process.cwd(), 'package.json'));
 
@@ -558,10 +559,14 @@ export function initOutputRuntime(getController: () => PlayerController | null):
     log: outputLog,
   });
   upnpNative = loadUpnp();
+  const xiaomiRuntime = getXiaomiRuntime();
   initOutputHost({
     local: localTransport(getController),
     native: upnpNative,
     airplay: loadAirplay(),
+    xiaomi: xiaomiRuntime,
+    xiaomiAuthStatus: () => xiaomiRuntime.authStatus(),
+    xiaomiDeliveryMode: () => xiaomiRuntime.getPrefs().deliveryMode,
     media,
     gena,
     subscribe: subscribeEvent,
@@ -585,6 +590,9 @@ export function initOutputRuntime(getController: () => PlayerController | null):
       }
     },
     log: outputLog,
+  });
+  xiaomiRuntime.setAuthChangeListener(() => {
+    getOutputHost()?.notifyXiaomiAuthChanged();
   });
   stopReceivers = async () => {
     await Promise.allSettled([scanSearchFlight, scanStopFlight]);

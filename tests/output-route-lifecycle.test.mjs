@@ -744,6 +744,12 @@ function runtimeHarness(options = {}) {
     '../mediaTransport/upnpClient': {},
     '../dohResolver': { getDohLookup: () => undefined },
     './airplayBonjourDiagnostics': {},
+    './xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener() {},
+      }),
+    },
     './outputHost': {
       getOutputHost: () => host,
       initOutputHost: () => {
@@ -1042,6 +1048,12 @@ test('the refresh IPC handler runs one round and never starts the full cycle', a
     '../outputs/outputRuntime': {
       rescanDlnaDevices: async () => calls.push('rescan'),
       syncOutputScan: () => calls.push('sync'),
+    },
+    '../outputs/xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener() {},
+      }),
     },
   };
   const code = transformSync(readFileSync(join(root, 'src/main/ipc/output.ts'), 'utf8'), {

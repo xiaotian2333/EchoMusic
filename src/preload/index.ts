@@ -1985,8 +1985,11 @@ contextBridge.exposeInMainWorld('electron', {
   output: {
     listTargets: () => ipcRenderer.invoke('output:list-targets'),
     refresh: () => ipcRenderer.invoke('output:refresh'),
-    connect: (targetId: string, pin?: string) =>
-      ipcRenderer.invoke('output:connect', targetId, pin),
+    connect: (
+      targetId: string,
+      pin?: string,
+      initialMedia?: { url: string; mime?: string; durationMs?: number },
+    ) => ipcRenderer.invoke('output:connect', targetId, pin, initialMedia),
     disconnect: () => ipcRenderer.invoke('output:disconnect'),
     setEnabled: (enabled: boolean) => ipcRenderer.invoke('output:set-enabled', enabled),
     setBrowsing: (open: boolean) => ipcRenderer.invoke('output:set-browsing', open),
@@ -2001,6 +2004,19 @@ contextBridge.exposeInMainWorld('electron', {
     }) => ipcRenderer.invoke('output:set-track-meta', meta),
     getSession: () => ipcRenderer.invoke('output:get-session'),
     clearRecords: () => ipcRenderer.invoke('output:clear-records'),
+    xiaomiAuthStatus: () => ipcRenderer.invoke('output:xiaomi-auth-status'),
+    xiaomiQrStart: () => ipcRenderer.invoke('output:xiaomi-qr-start'),
+    xiaomiQrPoll: (sessionId: string) => ipcRenderer.invoke('output:xiaomi-qr-poll', sessionId),
+    xiaomiQrCancel: (sessionId: string) => ipcRenderer.invoke('output:xiaomi-qr-cancel', sessionId),
+    xiaomiLoginPassToken: (payload: { userId?: string; passToken: string }) =>
+      ipcRenderer.invoke('output:xiaomi-login-pass-token', payload),
+    xiaomiLogout: () => ipcRenderer.invoke('output:xiaomi-logout'),
+    xiaomiGetPrefs: () => ipcRenderer.invoke('output:xiaomi-get-prefs'),
+    xiaomiSetPrefs: (prefs: {
+      forceUrlApi?: boolean;
+      lightUp?: boolean;
+      deliveryMode?: 'auto' | 'direct' | 'relay';
+    }) => ipcRenderer.invoke('output:xiaomi-set-prefs', prefs),
     onEvent: (func: (event: { type: string; payload?: unknown }) => void) => {
       const listener = (
         _event: Electron.IpcRendererEvent,

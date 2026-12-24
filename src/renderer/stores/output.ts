@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia';
 import { computed, effectScope, ref, watch } from 'vue';
 import { useSettingStore } from './setting';
+import type { XiaomiAuthStatus } from '../../shared/xiaomiCast';
 
 export interface OutputTargetView {
   targetId: string;
-  protocol: 'local' | 'dlna' | 'airplay';
+  protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
   displayName: string;
   location?: string;
   addresses?: string[];
@@ -24,7 +25,7 @@ export interface OutputTargetView {
 }
 
 export interface OutputSessionView {
-  protocol: 'local' | 'dlna' | 'airplay';
+  protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
   targetId?: string | null;
   displayName: string;
   state: string;
@@ -37,6 +38,7 @@ interface OutputView {
   targets?: OutputTargetView[];
   diagnostics?: string;
   searching?: boolean;
+  xiaomiAuth?: XiaomiAuthStatus | null;
 }
 
 function outputErrorMessage(error?: string): string {
@@ -58,6 +60,7 @@ export const useOutputStore = defineStore('output', () => {
   const settingStore = useSettingStore();
   const targets = ref<OutputTargetView[]>([]);
   const snapshot = ref<OutputSessionView | null>(null);
+  const xiaomiAuth = ref<XiaomiAuthStatus | null>(null);
   const diagnostics = ref('网络播放未开启');
   const remoteSearching = ref(false);
   const error = ref('');
@@ -86,6 +89,7 @@ export const useOutputStore = defineStore('output', () => {
     if (view.targets) targets.value = view.targets;
     if (typeof view.diagnostics === 'string') diagnostics.value = view.diagnostics;
     if (typeof view.searching === 'boolean') remoteSearching.value = view.searching;
+    if (view.xiaomiAuth !== undefined) xiaomiAuth.value = view.xiaomiAuth;
   }
 
   function outputApi() {
@@ -190,7 +194,46 @@ export const useOutputStore = defineStore('output', () => {
     connectingTargetId.value = targetId;
     error.value = '';
     try {
-      const result = await api.connect(targetId, pin);
+      let initialMedia: { url: string; mime?: string; durationMs?: number } | undefined;
+      const targetProtocol = targets.value.find((item) => item.targetId === targetId)?.protocol;
+      if (targetProtocol === 'xiaomi') {
+        // 小米 L05 等机型只支持 MP3/AAC：交接前先用 /song/url 预解析 MP3，避免把本机 OGG/FLAC 推给音箱。
+        try {
+          const { usePlayerStore } = await import('./player');
+          const { getSongMp3Url } = await import('@/api/music');
+          const { isMp3AudioUrl, xiaomiMp3QualityCandidates } =
+            await import('../../shared/xiaomiCast');
+          const playerStore = usePlayerStore();
+          const track = playerStore.currentTrackSnapshot;
+          if (track?.hash && track.source !== 'cloud') {
+            for (const q of xiaomiMp3QualityCandidates(settingStore.defaultAudioQuality)) {
+              try {
+                const res = await getSongMp3Url(track.hash, q, {
+                  albumId: track.albumId ?? undefined,
+                  albumAudioId:
+                    track.albumAudioId != null || track.mixSongId != null
+                      ? Number(track.albumAudioId ?? track.mixSongId)
+                      : undefined,
+                });
+                const urls = extractMp3UrlsFromResponse(res, isMp3AudioUrl);
+                if (!urls.length) continue;
+                initialMedia = {
+                  url: urls[0],
+                  mime: 'audio/mpeg',
+                  durationMs:
+                    Number(track.duration) > 0 ? Number(track.duration) * 1000 : undefined,
+                };
+                break;
+              } catch {
+                // 尝试下一档 MP3 音质。
+              }
+            }
+          }
+        } catch {
+          // 预解析失败时主进程会按本机音源格式安全兜底。
+        }
+      }
+      const result = await api.connect(targetId, pin, initialMedia);
       if (!result.ok) error.value = outputErrorMessage(result.error);
       apply(await api.getSession());
       return result;
@@ -229,6 +272,7 @@ export const useOutputStore = defineStore('output', () => {
     targets,
     visibleTargets,
     snapshot,
+    xiaomiAuth,
     diagnostics,
     error,
     busy,
@@ -245,3 +289,23 @@ export const useOutputStore = defineStore('output', () => {
     clearRecords,
   };
 });
+
+/** 从 /song/url 响应中取出 MP3 候选直链（兼容 data 包裹与备份地址字段）。 */
+function extractMp3UrlsFromResponse(payload: unknown, isMp3: (url: string) => boolean): string[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const body = payload as Record<string, unknown>;
+  const nested =
+    body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : null;
+  const primary = Array.isArray(body.url)
+    ? body.url
+    : Array.isArray(nested?.url)
+      ? (nested?.url as unknown[])
+      : [];
+  const backupsRaw = body.backupUrl ?? body.backup_url ?? nested?.backupUrl ?? nested?.backup_url;
+  const backups = Array.isArray(backupsRaw) ? backupsRaw : backupsRaw != null ? [backupsRaw] : [];
+  const out: string[] = [];
+  for (const item of [...primary, ...backups]) {
+    if (typeof item === 'string' && isMp3(item) && !out.includes(item)) out.push(item);
+  }
+  return out;
+}

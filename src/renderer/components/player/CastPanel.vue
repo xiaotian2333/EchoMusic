@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { vTooltip } from '@/components/ui/tooltip';
 import CastDeviceInfo from './CastDeviceInfo.vue';
+import XiaomiCastAccount from './XiaomiCastAccount.vue';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
@@ -24,8 +25,18 @@ const dlnaTargets = computed(() =>
 const airplayTargets = computed(() =>
   output.visibleTargets.filter((target) => target.protocol === 'airplay'),
 );
+const xiaomiTargets = computed(() =>
+  output.visibleTargets.filter((target) => target.protocol === 'xiaomi'),
+);
 const remoteActive = computed(() => output.snapshot && output.snapshot.protocol !== 'local');
-const remoteDeviceCount = computed(() => dlnaTargets.value.length + airplayTargets.value.length);
+const remoteDeviceCount = computed(
+  () => dlnaTargets.value.length + airplayTargets.value.length + xiaomiTargets.value.length,
+);
+const activeProtocolLabel = computed(() => {
+  if (output.snapshot?.protocol === 'dlna') return 'DLNA 投放';
+  if (output.snapshot?.protocol === 'xiaomi') return '小米音箱投放';
+  return 'AirPlay 投放';
+});
 const activeTitle = computed(() =>
   remoteActive.value ? output.snapshot?.displayName : '本机播放',
 );
@@ -141,7 +152,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="remoteActive" class="cast-current">
-      <span>{{ output.snapshot?.protocol === 'dlna' ? 'DLNA 投放' : 'AirPlay 投放' }}</span>
+      <span>{{ activeProtocolLabel }}</span>
       <button
         type="button"
         class="cast-stop-button soft-neutral-action app-focus-ring-soft echo-button-sized echo-button-standard"
@@ -234,6 +245,37 @@ onUnmounted(() => {
           </template>
           <p v-if="airplayTargets.length === 0" class="cast-empty">
             {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
+          </p>
+        </Scrollbar>
+      </section>
+
+      <section>
+        <div class="cast-section-title">
+          <span>小米音箱</span>
+          <small>{{ xiaomiTargets.length }} 台</small>
+        </div>
+        <XiaomiCastAccount variant="popover" />
+        <Scrollbar
+          v-if="output.xiaomiAuth?.loggedIn"
+          class="cast-device-scroll"
+          :scrollbar-inset="3"
+          :scrollbar-right-bleed="9"
+        >
+          <button
+            v-for="target in xiaomiTargets"
+            :key="target.targetId"
+            type="button"
+            class="cast-device-row app-focus-ring-soft"
+            :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
+            :disabled="
+              output.busy || !settingStore.networkPlaybackEnabled || !isTargetAvailable(target)
+            "
+            @click="choose(target)"
+          >
+            <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
+          </button>
+          <p v-if="xiaomiTargets.length === 0" class="cast-empty">
+            {{ output.searching ? '正在同步音箱' : '账号下暂无可用音箱' }}
           </p>
         </Scrollbar>
       </section>

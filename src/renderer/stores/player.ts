@@ -219,6 +219,7 @@ export const usePlayerStore = defineStore(
       typeof domainAffinityStore.prefetchNetworkIdentity === 'function'
         ? () => domainAffinityStore.prefetchNetworkIdentity()
         : undefined,
+      () => outputStore.snapshot?.protocol,
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
@@ -1012,6 +1013,7 @@ export const usePlayerStore = defineStore(
         reset: () => abLoopRef.manager?.reset(),
         isEnabled: () => state.abLoop.enabled,
       },
+      () => outputStore.snapshot?.protocol,
     );
     const abLoopManager = createAbLoopController(state.abLoop, {
       getDurationMs: () => Math.max(0, Math.round(state.duration * 1000)),

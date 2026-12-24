@@ -171,6 +171,29 @@ export async function getSongUrl(
 }
 
 /**
+ * 通过 `/song/url` 获取 MP3 播放地址。
+ * 概念版聚合接口（/song/url/auth/merge）带 `need_ogg=1`，128/320 会返回 OGG；
+ * 音箱等只支持 MP3/AAC 的投屏设备使用 `/song/url`（不带 need_ogg）获取 MP3 直链。
+ */
+export async function getSongMp3Url(
+  hash: string,
+  quality: '128' | '320' = '128',
+  options?: SongUrlOptions,
+) {
+  const origin = getCurrentRequestOrigin();
+  return runWithRequestOrigin(origin, () =>
+    request.get('/song/url', {
+      params: {
+        hash,
+        quality,
+        album_id: options?.albumId ?? 0,
+        album_audio_id: options?.albumAudioId ?? 0,
+      },
+    }),
+  );
+}
+
+/**
  * 获取歌曲播放权限/音质信息
  */
 export function getSongPrivilegeLite(hash: string, albumId?: string | number) {

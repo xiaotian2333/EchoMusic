@@ -148,6 +148,7 @@ jobs:
             native/echo-opencc
             native/echo-upnp
             native/echo-airplay
+            native/echo-xiaomi-cast
 
       - name: Add Rust cross-compile target
         if: matrix.rust_target != ''
@@ -195,6 +196,7 @@ jobs:
           build_addon echo-opencc & pids+=("$!")
           build_addon echo-upnp & pids+=("$!")
           build_addon echo-airplay & pids+=("$!")
+          build_addon echo-xiaomi-cast & pids+=("$!")
 
           status=0
           for pid in "${pids[@]}"; do
@@ -285,7 +287,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          addons=(echo-audio-capture echo-media-controls echo-audio-player echo-sqlite-store echo-opencc echo-upnp echo-airplay)
+          addons=(echo-audio-capture echo-media-controls echo-audio-player echo-sqlite-store echo-opencc echo-upnp echo-airplay echo-xiaomi-cast)
           if [ "${{ runner.os }}" = "Windows" ] || [ "${{ runner.os }}" = "macOS" ]; then
             addons+=(echo-platform-adaptor)
           fi

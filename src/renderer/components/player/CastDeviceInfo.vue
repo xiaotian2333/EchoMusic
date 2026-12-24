@@ -7,10 +7,11 @@ import { iconLoader2, iconLock } from '@/icons';
 import type { OutputTargetView } from '@/stores/output';
 
 const props = defineProps<{ target: OutputTargetView; connecting?: boolean }>();
-const name = computed(
-  () =>
-    props.target.displayName || (props.target.protocol === 'dlna' ? 'DLNA 设备' : 'AirPlay 设备'),
-);
+const name = computed(() => {
+  if (props.target.displayName) return props.target.displayName;
+  if (props.target.protocol === 'xiaomi') return '小米音箱';
+  return props.target.protocol === 'dlna' ? 'DLNA 设备' : 'AirPlay 设备';
+});
 const model = computed(() =>
   [...new Set([props.target.manufacturer, props.target.modelName].filter(Boolean))].join(' · '),
 );

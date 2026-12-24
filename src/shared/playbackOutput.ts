@@ -20,7 +20,7 @@ export const OUTPUT_IPC_CHANNELS = {
   Event: 'output:event',
 } as const;
 
-export type OutputProtocol = 'local' | 'dlna' | 'airplay';
+export type OutputProtocol = 'local' | 'dlna' | 'airplay' | 'xiaomi';
 
 export type OutputBackendSemantics = 'remote-media' | 'local-pcm';
 
@@ -111,6 +111,13 @@ export interface OutputTrackMeta {
   artist?: string;
   album?: string;
   artwork?: string;
+  durationMs?: number;
+}
+
+/** 连接远端设备时预解析好的交接音源（如小米音箱专用的 MP3 直链），避免交接本机不可播格式。 */
+export interface OutputInitialMedia {
+  url: string;
+  mime?: string;
   durationMs?: number;
 }
 

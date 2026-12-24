@@ -1,4 +1,10 @@
-import { getCloudSongUrl, getSongClimax, getSongPrivilegeLite, getSongUrl } from '@/api/music';
+import {
+  getCloudSongUrl,
+  getSongClimax,
+  getSongMp3Url,
+  getSongPrivilegeLite,
+  getSongUrl,
+} from '@/api/music';
 import type { CloudAudioSource, Song, SongRelateGood } from '@/models/song';
 import logger from '@/utils/logger';
 import { normalizeCoverUrl } from '@/utils/cover';
@@ -213,6 +219,7 @@ export const createResolver = (
     options?: { networkKeyPromise?: Promise<string | null> },
   ) => Promise<ResolvedAudioSource>,
   prefetchCatalogNetworkIdentity?: () => Promise<string | null>,
+  getOutputProtocol?: () => string | undefined,
 ) => {
   const getEffectiveAudioQuality = (track?: Pick<Song, 'id'>): AudioQualityValue => {
     const isCurrentTrack = !track || String(track.id) === String(state.currentTrackId);
@@ -419,10 +426,12 @@ export const createResolver = (
     },
   ): Promise<ResolvedAudioSource> => {
     const effectOverride = options?.effect !== undefined ? normalizeEffect(options.effect) : null;
+    const isXiaomiTarget = (getOutputProtocol?.() ?? 'local') === 'xiaomi';
     const canReuseCurrentSource =
       !effectOverride &&
       state.currentResolvedSourceKind !== 'mv' &&
       !!track.audioUrl &&
+      !(isXiaomiTarget && !isMp3AudioUrl(track.audioUrl)) &&
       !options?.forceReload &&
       !!state.currentTrackId &&
       String(track.id) === String(state.currentTrackId) &&
@@ -784,6 +793,41 @@ export const createResolver = (
       settingStore.viperQualityEnabled === false && isViperAudioQuality(quality)
         ? '蝰蛇音质未开启'
         : getPlaybackQualityAccessReason(quality, qualityAccess, qualityAccessStore.membership);
+    // 小米音箱（尤其 L05B/L05C）不支持 FLAC/OGG：投放时统一走 /song/url 取 MP3 直链。
+    // 本机音效与分轨只作用于本机 PCM，不应用到小米云端投放流。
+    if (isXiaomiTarget && catalogHash) {
+      for (const mp3Quality of xiaomiMp3QualityCandidates(audioQuality)) {
+        if (!isCurrentQualityAccess()) {
+          return { url: '', quality: null, effect: 'none', loudness: null };
+        }
+        try {
+          const res = await getSongMp3Url(catalogHash, mp3Quality, getCatalogUrlOptions());
+          rememberCatalogTrackLoudness(res);
+          const urls = resolveUrlsFromResponse(res).filter(isMp3AudioUrl);
+          if (!urls.length) continue;
+          const transformed = await finalizeResolvedSource(
+            {
+              url: urls[0],
+              urls,
+              quality: mp3Quality,
+              effect: 'none',
+              loudness: catalogLoudness,
+              sourceKind: 'catalog',
+            },
+            'catalog',
+            catalogNetworkKeyPromise,
+          );
+          if (transformed) return transformed;
+        } catch (error) {
+          logger.warn('PlayerResolver', 'Fetch Xiaomi MP3 url failed:', {
+            quality: mp3Quality,
+            error: String(error),
+          });
+        }
+      }
+      logger.warn('PlayerResolver', '小米音箱 MP3 直链解析未命中，回退通用音质解析');
+    }
+
     if (
       audioEffect !== 'none' &&
       (!isViperAudioQuality(audioEffect) || !accessReason(audioEffect))
@@ -1244,3 +1288,24 @@ export const createResolver = (
     fetchClimaxMarks,
   };
 };
+
+/** 判断 URL 是否为 MP3 文件（按路径扩展名，忽略 query）。 */
+function isMp3AudioUrl(url: string): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  const raw = url.trim();
+  const pathPart = raw.includes('://')
+    ? (() => {
+        try {
+          return new URL(raw).pathname;
+        } catch {
+          return raw.split(/[?#]/)[0];
+        }
+      })()
+    : raw.split(/[?#]/)[0];
+  return pathPart.toLowerCase().endsWith('.mp3');
+}
+
+/** 小米音箱 MP3 音质候选：128 优先 128，其余（含 FLAC）优先 320 再兜底 128。 */
+function xiaomiMp3QualityCandidates(preferred?: string | null): Array<'128' | '320'> {
+  return preferred === '128' ? ['128', '320'] : ['320', '128'];
+}

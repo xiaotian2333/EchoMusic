@@ -10,6 +10,7 @@ import type {
   OutputSessionSnapshot,
   OutputTargetEntry,
   OutputTrackMeta,
+  OutputInitialMedia,
 } from '../../shared/playbackOutput';
 import { DEFAULT_PLAYER_VOLUME } from '../../shared/playback';
 import { CommandGate } from './commandGate';
@@ -19,6 +20,12 @@ import {
   type UpnpDeviceSnapshot,
   type UpnpNativeLike,
 } from '../mediaTransport/dlnaAdapter';
+import { XiaomiBackend, type XiaomiControlLike } from '../mediaTransport/xiaomiAdapter';
+import type {
+  XiaomiAuthStatus,
+  XiaomiDeliveryMode,
+  XiaomiDeviceInfo,
+} from '../../shared/xiaomiCast';
 import { MediaServer } from '../mediaTransport/mediaServer';
 import {
   endpointAllowed,
@@ -134,6 +141,9 @@ export interface OutputHostDeps {
   emitOutput?: (event: { type: string; payload?: unknown }) => void;
   native?: UpnpNativeLike | null;
   airplay?: AirplayControl | null;
+  xiaomi?: XiaomiControlLike | null;
+  xiaomiAuthStatus?: () => XiaomiAuthStatus | null;
+  xiaomiDeliveryMode?: () => XiaomiDeliveryMode;
   media?: MediaServer;
   /** 单测允许回环中转；正式环境设备访问不了 127.0.0.1。 */
   allowLoopbackRelay?: boolean;
@@ -205,7 +215,20 @@ interface AirplayTarget {
   supportsRaop?: boolean;
 }
 
-type RouteMode = 'local' | 'dlna' | 'airplay';
+interface XiaomiTarget {
+  kind: 'xiaomi';
+  targetId: string;
+  displayName: string;
+  hardware: string;
+  model: string;
+  miotDid: string;
+}
+
+function xiaomiTargetNote(target: XiaomiTarget): string | undefined {
+  return compactJoin([target.hardware, target.model, '小米云投放']) || undefined;
+}
+
+type RouteMode = 'local' | 'dlna' | 'airplay' | 'xiaomi';
 
 const OFFLINE_LIMIT = 3;
 const VOLUME_GUARD_MS = 1000;
@@ -394,6 +417,7 @@ export class OutputHost {
   private readonly volumes = new Map<string, number>();
   private readonly dlnaTargets = new Map<string, DlnaTarget>();
   private readonly airplayTargets = new Map<string, AirplayTarget>();
+  private readonly xiaomiTargets = new Map<string, XiaomiTarget>();
   private localDevices: OutputTargetEntry[] = [];
   private mode: RouteMode = 'local';
   private link: 'up' | 'lost' = 'up';
@@ -401,7 +425,7 @@ export class OutputHost {
   private browsing = false;
   private routeEpoch = 0;
   private sessionToken = 0;
-  private backend: DlnaBackend | null = null;
+  private backend: DlnaBackend | XiaomiBackend | null = null;
   private backendBus: EventEmitter | null = null;
   private device: UpnpDeviceSnapshot | null = null;
   private sinkInfo: string | null = null;
@@ -441,6 +465,11 @@ export class OutputHost {
   private dlnaDescriptionFailures: DlnaDescriptionFailure[] = [];
   /** DLNA SSDP 扫描正在进行。由 outputRuntime 在扫描 flight 前后置位。 */
   private dlnaScanning = false;
+  private xiaomiRefreshing = false;
+  private xiaomiRefreshFlight: Promise<void> | null = null;
+  private xiaomiPollInFlight = false;
+  private lastXiaomiStatusCode = -2;
+  private lastXiaomiStatusLogAt = 0;
 
   constructor(private readonly deps: OutputHostDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -474,11 +503,11 @@ export class OutputHost {
   }
 
   get ownsTransport(): boolean {
-    return this.mode === 'dlna';
+    return this.mode === 'dlna' || this.mode === 'xiaomi';
   }
 
   get suppressLocalPlaybackEvents(): boolean {
-    return this.mode === 'dlna';
+    return this.ownsTransport;
   }
 
   get airplayActive(): boolean {
@@ -497,7 +526,10 @@ export class OutputHost {
    * 扫描早已结束后继续转圈。
    */
   get searching(): boolean {
-    return this.wantsScan && (this.airplayScanFlight !== null || this.dlnaScanning);
+    return (
+      this.wantsScan &&
+      (this.airplayScanFlight !== null || this.dlnaScanning || this.xiaomiRefreshing)
+    );
   }
 
   get diagnosticMessage(): string {
@@ -641,6 +673,74 @@ export class OutputHost {
     this.publish();
   }
 
+  noteXiaomiDevices(devices: XiaomiDeviceInfo[]): void {
+    if (this.shuttingDown) return;
+    const seen = new Set<string>();
+    for (const device of devices) {
+      const id = String(device.deviceId ?? '').trim();
+      if (!id) continue;
+      seen.add(id);
+      const displayName = device.name?.trim() || device.model?.trim() || '小米音箱';
+      this.xiaomiTargets.set(id, {
+        kind: 'xiaomi',
+        targetId: id,
+        displayName,
+        hardware: device.hardware ?? '',
+        model: device.model ?? '',
+        miotDid: device.miotDid ?? '',
+      });
+    }
+    for (const id of [...this.xiaomiTargets.keys()]) {
+      if (!seen.has(id)) {
+        this.xiaomiTargets.delete(id);
+        // 云端列表移除当前活动音箱不等于传输断开；只有状态轮询确认离线才 loseLink。
+      }
+    }
+    this.publish();
+  }
+
+  /** 从小米云拉取账号下的音箱列表并刷新投放目标（并发去重）。 */
+  refreshXiaomiDevices(): Promise<void> {
+    if (this.xiaomiRefreshFlight) return this.xiaomiRefreshFlight;
+    this.xiaomiRefreshFlight = (async () => {
+      const loggedIn = this.deps.xiaomiAuthStatus?.()?.loggedIn !== false;
+      if (!this.deps.xiaomi?.available || !loggedIn || this.shuttingDown) {
+        if (this.xiaomiTargets.size > 0) this.noteXiaomiDevices([]);
+        return;
+      }
+      this.xiaomiRefreshing = true;
+      this.publish();
+      try {
+        const devices = await this.deps.xiaomi.listDevices();
+        if (this.shuttingDown) return;
+        this.noteXiaomiDevices(devices);
+      } catch (error) {
+        this.log(
+          'warn',
+          `小米音箱云端列表获取失败: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        this.xiaomiRefreshing = false;
+        this.publish();
+      }
+    })().finally(() => {
+      this.xiaomiRefreshFlight = null;
+    });
+    return this.xiaomiRefreshFlight;
+  }
+
+  /** 登录态变化后刷新目标并广播给渲染层。 */
+  notifyXiaomiAuthChanged(): void {
+    if (this.shuttingDown) return;
+    if (!this.deps.xiaomiAuthStatus?.()?.loggedIn) {
+      this.xiaomiTargets.clear();
+    }
+    if (this.wantsScan && this.deps.xiaomiAuthStatus?.()?.loggedIn) {
+      void this.refreshXiaomiDevices();
+    }
+    this.publish();
+  }
+
   noteAirplayDevices(
     devices: AirplayDeviceInfo[],
     options: { pruneMissing?: boolean } = {},
@@ -738,6 +838,11 @@ export class OutputHost {
       this.dlnaTargets.size === 0
     ) {
       this.diagnostics = 'DLNA 模块尚未构建';
+    }
+    if (this.wantsScan && this.deps.xiaomi?.available) {
+      await this.refreshXiaomiDevices();
+    } else if (!this.deps.xiaomiAuthStatus?.()?.loggedIn && this.xiaomiTargets.size > 0) {
+      this.xiaomiTargets.clear();
     }
     this.publish();
     return this.targets();
@@ -870,7 +975,22 @@ export class OutputHost {
         available: true,
       },
     }));
-    return [...this.localDevices, ...dlna, ...airplay];
+    const xiaomi: OutputTargetEntry[] = [...this.xiaomiTargets.values()].map((target) => ({
+      targetId: target.targetId,
+      protocol: 'xiaomi',
+      displayName: target.displayName,
+      manufacturer: '小米',
+      modelName: target.hardware || target.model || undefined,
+      modelDescription: target.model || undefined,
+      note: xiaomiTargetNote(target),
+      lastSeenAt: this.now(),
+      connection: {
+        connected:
+          this.mode === 'xiaomi' && this.targetId === target.targetId && this.link === 'up',
+        available: true,
+      },
+    }));
+    return [...this.localDevices, ...dlna, ...airplay, ...xiaomi];
   }
 
   snapshot(): OutputSessionSnapshot {
@@ -898,7 +1018,12 @@ export class OutputHost {
       volume: this.deviceVolume,
       capabilities: {
         pause: protocol !== 'local',
-        seek: protocol === 'dlna' || protocol === 'airplay' ? 'by-time' : 'none',
+        seek:
+          protocol === 'xiaomi' && this.backend instanceof XiaomiBackend
+            ? this.backend.seekCapability
+            : protocol === 'dlna' || protocol === 'airplay' || protocol === 'xiaomi'
+              ? 'by-time'
+              : 'none',
         volume: protocol !== 'local',
         mute: false,
         rate: false,
@@ -906,8 +1031,9 @@ export class OutputHost {
         nextUri: false,
         gapless: false,
         dsp: protocol === 'airplay',
-        spectrum: protocol !== 'dlna',
-        relayed: protocol === 'dlna' ? Boolean(this.activeToken) : undefined,
+        spectrum: protocol === 'local' || protocol === 'airplay',
+        relayed:
+          protocol === 'dlna' || protocol === 'xiaomi' ? Boolean(this.activeToken) : undefined,
       },
     };
   }
@@ -926,14 +1052,19 @@ export class OutputHost {
     return { ok: false, error: '应用正在退出，连接已取消' };
   }
 
-  connect(targetId: string, pin?: string): Promise<{ ok: boolean; error?: string }> {
+  connect(
+    targetId: string,
+    pin?: string,
+    initialMedia?: OutputInitialMedia,
+  ): Promise<{ ok: boolean; error?: string }> {
     if (this.shuttingDown) return Promise.resolve(this.canceledConnection());
-    return this.runRoute(() => this.connectBody(targetId, pin));
+    return this.runRoute(() => this.connectBody(targetId, pin, initialMedia));
   }
 
   private async connectBody(
     targetId: string,
     pin?: string,
+    initialMedia?: OutputInitialMedia,
   ): Promise<{ ok: boolean; error?: string }> {
     if (this.shuttingDown) return this.canceledConnection();
     if (targetId.startsWith('local:')) {
@@ -952,6 +1083,8 @@ export class OutputHost {
     if (dlna) return this.connectDlna(dlna);
     const airplay = this.airplayTargets.get(targetId);
     if (airplay) return this.connectAirplay(airplay, pin);
+    const xiaomi = this.xiaomiTargets.get(targetId);
+    if (xiaomi) return this.connectXiaomi(xiaomi, initialMedia);
     return { ok: false, error: '设备不在当前发现结果里' };
   }
 
@@ -1148,6 +1281,189 @@ export class OutputHost {
       }
     } else {
       this.log('info', `DLNA 已连接，但本机没有当前音源可接管: target=${this.targetName || '-'}`);
+    }
+    this.publish();
+    this.emitPlayer('state-change', this.statePayload());
+    return { ok: true };
+  }
+
+  private async connectXiaomi(
+    target: XiaomiTarget,
+    initialMedia?: OutputInitialMedia,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const control = this.deps.xiaomi;
+    if (!control?.available || !this.deps.media) {
+      return { ok: false, error: '小米音箱投放尚未就绪（原生模块或媒体中转不可用）' };
+    }
+    if (this.deps.xiaomiAuthStatus && !this.deps.xiaomiAuthStatus()?.loggedIn) {
+      return { ok: false, error: '请先登录小米账号' };
+    }
+
+    let volume: number | null = null;
+    try {
+      const status = await Promise.race([
+        control.getPlayStatus(target.targetId),
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => resolve(null), 4_000);
+          timer.unref?.();
+        }),
+      ]);
+      if (status && status.volume != null && Number.isFinite(status.volume)) {
+        volume = clampVolume(status.volume);
+      }
+    } catch {
+      // 首次连接读不到音量时用本机音量兜底。
+    }
+
+    await this.stopRemote(false);
+    if (this.shuttingDown) return this.canceledConnection();
+    const localState = this.deps.local.getState();
+    let handoffUrl = String(initialMedia?.url ?? localState?.path ?? '').trim();
+    if (!initialMedia?.url && /\.(ogg|flac|mkv)(\?|$)/i.test(handoffUrl)) {
+      // 本机音源为音箱不支持的格式且 MP3 预解析未拿到：宁可暂不接交接，也不推给音箱反复播报失败。
+      this.log('warn', '小米音箱交接跳过非 MP3 本机音源，请重新播放歌曲以 MP3 投放');
+      handoffUrl = '';
+    }
+    const handoffPosition =
+      Number.isFinite(localState?.timePos) && (localState?.timePos ?? 0) > 0
+        ? Number(localState?.timePos)
+        : 0;
+    const handoffWasPlaying = Boolean(localState?.playing) && !localState?.paused;
+    if (
+      (this.trackMeta.durationMs == null || this.trackMeta.durationMs <= 0) &&
+      Number.isFinite(localState?.duration) &&
+      (localState?.duration ?? 0) > 0
+    ) {
+      // trackMeta 异步到达前先借用本机播放器时长，保证接管时的偏移 seek 可计算。
+      this.trackMeta = { ...this.trackMeta, durationMs: Number(localState?.duration) * 1000 };
+    }
+    this.savedLocalVolume = localState?.volume ?? this.savedLocalVolume;
+    try {
+      await this.deps.local.pause();
+    } catch (error) {
+      this.log('warn', `暂停本机失败: ${String(error)}`);
+    }
+    if (this.shuttingDown) return this.canceledConnection();
+
+    this.routeEpoch += 1;
+    this.sessionToken += 1;
+    this.mode = 'xiaomi';
+    this.link = 'up';
+    this.targetId = target.targetId;
+    this.targetName = target.displayName || '小米音箱';
+    this.device = null;
+    this.sinkInfo = null;
+    this.deviceVolume = volume ?? clampVolume(localState?.volume ?? DEFAULT_PLAYER_VOLUME);
+    this.volumeGuardUntil = this.now() + VOLUME_GUARD_MS;
+    this.playing = false;
+    this.takenOver = false;
+    this.offlineStreak = 0;
+    this.activeToken = null;
+    this.mediaSessionId = `xiaomi:${this.routeEpoch}`;
+    this.backendBus = new EventEmitter();
+    this.backend = new XiaomiBackend({
+      targetId: target.targetId,
+      hardware: target.hardware || target.model,
+      displayName: this.targetName,
+      routeEpoch: this.routeEpoch,
+      trackGeneration: 1,
+      control,
+      media: this.deps.media,
+      mediaSessionId: this.mediaSessionId,
+      bus: this.backendBus,
+      now: this.now,
+      allowLoopbackRelay: this.deps.allowLoopbackRelay,
+      log: (level, message) => this.log(level, message),
+      getDeliveryMode: () => this.deps.xiaomiDeliveryMode?.() ?? 'auto',
+      onPlaybackError: (message) => {
+        if (this.mode !== 'xiaomi') return;
+        this.diagnostics = message;
+        this.emitPlayer('error', { code: 'output-xiaomi-play-failed', message });
+        this.publish();
+      },
+      onActiveTokenChange: (token) => {
+        if (this.mode === 'xiaomi') this.activeToken = token;
+      },
+    });
+    const token = this.sessionToken;
+    this.backendBus.on('playback-ended', (payload: { trackGeneration?: number }) => {
+      if (token !== this.sessionToken || this.link !== 'up') return;
+      this.playing = false;
+      this.emitPlayer('state-change', this.statePayload());
+      this.emitPlayer('playback-end', 'eof', {
+        trackSeq: this.playerEventTrackSeq(payload?.trackGeneration),
+        generation: this.routeEpoch,
+      });
+    });
+    this.stopTimers();
+    this.pollTimer = this.schedule(() => {
+      void this.pollOnce();
+    }, 2000);
+    this.diagnostics = '已连接小米音箱。音频经本机局域网中转发送，本机音效不会作用在投放音频上';
+
+    if (handoffUrl) {
+      if (initialMedia?.mime || initialMedia?.durationMs) {
+        this.trackMeta = {
+          ...this.trackMeta,
+          mime: initialMedia.mime ?? this.trackMeta.mime,
+          durationMs: initialMedia.durationMs ?? this.trackMeta.durationMs,
+        };
+      }
+      const generation = this.commands.bump();
+      const handoffTrackSeq =
+        Number.isFinite(localState?.trackSeq) && (localState?.trackSeq ?? 0) > 0
+          ? Number(localState?.trackSeq)
+          : null;
+      try {
+        const handoff = await this.commands.run(async () => {
+          // 交接位置直接作为字节偏移起点下发，只推一次流，避免先起播再立刻 seek 重推两条流。
+          const loaded = await this.loadBody(
+            handoffUrl,
+            generation,
+            generation,
+            undefined,
+            handoffTrackSeq,
+            handoffPosition > 0.5 ? handoffPosition : undefined,
+          );
+          if (!loaded || this.shuttingDown || generation !== this.commands.current) return null;
+          if (this.shuttingDown || generation !== this.commands.current) return null;
+          if (handoffWasPlaying && !this.takenOver) await this.playBody(generation);
+          return loaded;
+        });
+        if (this.shuttingDown) return this.canceledConnection();
+        this.diagnostics = handoff
+          ? handoffWasPlaying
+            ? '已连接并开始投放当前歌曲'
+            : '已连接，当前歌曲已发送到音箱'
+          : '已连接';
+      } catch (error) {
+        if (this.shuttingDown) return this.canceledConnection();
+        if (generation !== this.commands.current) return { ok: true };
+        const message = error instanceof Error ? error.message : String(error);
+        this.log(
+          'warn',
+          `小米音箱接管当前音源失败: target=${this.targetName || '-'}, error=${message}`,
+        );
+        await this.stopRemote(false);
+        if (this.shuttingDown) return this.canceledConnection();
+        this.mode = 'local';
+        this.link = 'up';
+        this.targetId = null;
+        this.targetName = '';
+        this.deviceVolume = localState?.volume ?? this.deviceVolume;
+        this.diagnostics = `投放失败：${message}，已继续本机播放`;
+        try {
+          if (handoffPosition > 0) await this.deps.local.seek(handoffPosition);
+          if (!this.shuttingDown && handoffWasPlaying) await this.deps.local.play();
+        } catch (restoreError) {
+          this.log('warn', `恢复本机播放失败: ${String(restoreError)}`);
+        }
+        this.publish();
+        this.emitPlayer('state-change', this.statePayload());
+        return { ok: false, error: message };
+      }
+    } else {
+      this.log('info', `小米音箱已连接，当前本机无音源可接管: target=${this.targetName}`);
     }
     this.publish();
     this.emitPlayer('state-change', this.statePayload());
@@ -1351,10 +1667,12 @@ export class OutputHost {
     return id;
   }
 
-  load(url: string, requestId?: number, trackId?: number | null) {
+  load(url: string, requestId?: number, trackId?: number | null, startPositionSec?: number) {
     if (this.shuttingDown || !this.ownsTransport) return Promise.resolve(null);
     if (requestId != null && requestId !== this.commands.current) return Promise.resolve(null);
-    return this.commands.run((generation) => this.loadBody(url, generation, requestId, trackId));
+    return this.commands.run((generation) =>
+      this.loadBody(url, generation, requestId, trackId, undefined, startPositionSec),
+    );
   }
 
   async switchSource(
@@ -1486,13 +1804,16 @@ export class OutputHost {
       targets: this.targets(),
       diagnostics: this.diagnostics,
       searching: this.searching,
+      xiaomiAuth: this.deps.xiaomiAuthStatus?.() ?? null,
     };
   }
 
   /** GENA 通知。旧会话的回调在替换 backend 后自然落到新门上会被拒绝。 */
   ingestLastChange(xml: string): void {
-    if (!this.backend || this.mode !== 'dlna' || this.link !== 'up' || !xml) return;
     const backend = this.backend;
+    if (!(backend instanceof DlnaBackend) || this.mode !== 'dlna' || this.link !== 'up' || !xml) {
+      return;
+    }
     const token = this.sessionToken;
     backend.handleLastChange(xml);
     void backend.getState().then((state) => {
@@ -1546,8 +1867,12 @@ export class OutputHost {
 
   /** 测试和运行时共用的一次状态轮询。 */
   async pollOnce(): Promise<void> {
+    if (this.shuttingDown || this.link !== 'up') return;
+    if (this.mode === 'xiaomi') {
+      await this.pollXiaomiOnce();
+      return;
+    }
     if (
-      this.shuttingDown ||
       this.mode !== 'dlna' ||
       this.link !== 'up' ||
       !this.backend ||
@@ -1558,7 +1883,9 @@ export class OutputHost {
     }
     const token = this.sessionToken;
     const backend = this.backend;
+    if (!(backend instanceof DlnaBackend)) return;
     const device = this.device;
+    if (!device) return;
     const av = findService(device.services, 'AVTransport');
     if (!av) return;
     try {
@@ -1610,12 +1937,107 @@ export class OutputHost {
     }
   }
 
+  private async pollXiaomiOnce(): Promise<void> {
+    if (
+      this.shuttingDown ||
+      this.mode !== 'xiaomi' ||
+      this.link !== 'up' ||
+      !(this.backend instanceof XiaomiBackend) ||
+      !this.deps.xiaomi ||
+      !this.targetId
+    ) {
+      return;
+    }
+    if (this.xiaomiPollInFlight) return;
+    this.xiaomiPollInFlight = true;
+    const token = this.sessionToken;
+    const backend = this.backend;
+    const targetId = this.targetId;
+    try {
+      const sample = await this.deps.xiaomi.getPlayStatus(targetId);
+      if (
+        this.shuttingDown ||
+        token !== this.sessionToken ||
+        backend !== this.backend ||
+        this.mode !== 'xiaomi' ||
+        this.link !== 'up'
+      ) {
+        return;
+      }
+      this.offlineStreak = 0;
+      if (
+        sample.status !== this.lastXiaomiStatusCode ||
+        this.now() - this.lastXiaomiStatusLogAt > 30_000
+      ) {
+        this.lastXiaomiStatusCode = sample.status;
+        this.lastXiaomiStatusLogAt = this.now();
+        this.log(
+          'info',
+          `小米音箱状态回报: target=${this.targetName || '-'}, status=${sample.status}, position=${sample.positionSec.toFixed(1)}s, reported=${sample.positionReported}, duration=${sample.durationSec.toFixed(1)}s, volume=${sample.volume ?? '-'}`,
+        );
+      }
+      backend.observeStatus({
+        status: sample.status,
+        volume: sample.volume ?? null,
+        positionSec: sample.positionSec,
+        durationSec: sample.durationSec,
+        positionReported: sample.positionReported,
+      });
+      const state = await backend.getState();
+      if (
+        this.shuttingDown ||
+        token !== this.sessionToken ||
+        backend !== this.backend ||
+        this.link !== 'up'
+      ) {
+        return;
+      }
+      const wasPlaying = this.playing;
+      const volumeBefore = this.deviceVolume;
+      this.position = state.positionSec;
+      this.duration = state.durationSec ?? this.duration;
+      this.trackSeq = state.trackGeneration;
+      this.playing = state.state === 'playing';
+      this.activeToken = backend.activeToken;
+      if (sample.volume != null && this.now() >= this.volumeGuardUntil) {
+        this.deviceVolume = sample.volume;
+      }
+      if (this.trackSeq > 0) {
+        this.emitPlayer('time-update', {
+          time: this.position,
+          trackSeq: this.playerEventTrackSeq(),
+          generation: this.routeEpoch,
+        });
+      }
+      if (wasPlaying !== this.playing) {
+        this.emitPlayer('state-change', this.statePayload());
+      }
+      // 进度变化走 time-update；只有播放态或音量变化才重建 snapshot/targets 推送给 UI。
+      if (wasPlaying !== this.playing || volumeBefore !== this.deviceVolume) {
+        this.publish();
+      }
+    } catch (error) {
+      if (token !== this.sessionToken || this.mode !== 'xiaomi') return;
+      this.offlineStreak += 1;
+      this.log(
+        'warn',
+        `小米音箱状态轮询失败 (${this.offlineStreak}/${OFFLINE_LIMIT}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (this.offlineStreak >= OFFLINE_LIMIT) {
+        await this.loseLink('device-offline');
+      }
+    } finally {
+      this.xiaomiPollInFlight = false;
+    }
+  }
+
   private async loadBody(
     url: string,
     generation: number,
     requestId?: number,
     trackId?: number | null,
     playerTrackSeqOverride?: number | null,
+    startPositionSec?: number,
   ): Promise<{ seq: number; duration: number } | null> {
     if (this.shuttingDown || generation !== this.commands.current) return null;
     if (this.link !== 'up' || !this.backend) {
@@ -1623,27 +2045,38 @@ export class OutputHost {
     }
     if (requestId != null && requestId !== generation) return null;
     const backend = this.backend;
-    const plan = decideMediaDelivery({
-      url,
-      headers: this.trackMeta.headers,
-      mime: this.trackMeta.mime,
-      sinkProtocolInfo: this.sinkInfo,
-    });
-    if (!plan.ok) throw new Error(plan.reason);
-    const deliveryUrl =
-      plan.mode === 'direct' ? plan.url : await this.relay(plan.source, plan.mime, generation);
-    if (
-      !deliveryUrl ||
-      this.shuttingDown ||
-      generation !== this.commands.current ||
-      backend !== this.backend
-    )
-      return null;
-    this.takenOver = false;
-    await backend.setTrackMeta(this.trackMeta);
-    if (this.shuttingDown || generation !== this.commands.current || backend !== this.backend)
-      return null;
-    backend.setSourceHint({ mime: plan.mime, relayed: plan.mode === 'relay' });
+    let deliveryUrl: string | null = url;
+    if (this.mode === 'xiaomi') {
+      // 小米音箱后端在内部统一经局域网中转登记资源（支持字节偏移 seek），不重复走 host relay。
+      if (!(backend instanceof XiaomiBackend)) throw new Error('小米音箱后端尚未就绪');
+      await backend.setTrackMeta(this.trackMeta);
+      if (startPositionSec != null && startPositionSec > 0.5) {
+        backend.prepareStartPosition(startPositionSec);
+      }
+      backend.setSourceHint({ mime: this.trackMeta.mime ?? undefined, relayed: true });
+    } else {
+      const plan = decideMediaDelivery({
+        url,
+        headers: this.trackMeta.headers,
+        mime: this.trackMeta.mime,
+        sinkProtocolInfo: this.sinkInfo,
+      });
+      if (!plan.ok) throw new Error(plan.reason);
+      deliveryUrl =
+        plan.mode === 'direct' ? plan.url : await this.relay(plan.source, plan.mime, generation);
+      if (
+        !deliveryUrl ||
+        this.shuttingDown ||
+        generation !== this.commands.current ||
+        backend !== this.backend
+      )
+        return null;
+      this.takenOver = false;
+      await backend.setTrackMeta(this.trackMeta);
+      if (this.shuttingDown || generation !== this.commands.current || backend !== this.backend)
+        return null;
+      backend.setSourceHint({ mime: plan.mime, relayed: plan.mode === 'relay' });
+    }
     const loaded =
       trackId != null && trackId > 0
         ? await backend.loadMkv(deliveryUrl, trackId)
@@ -1652,8 +2085,9 @@ export class OutputHost {
       await backend.stop().catch(() => undefined);
       return null;
     }
+    if (backend instanceof XiaomiBackend) this.activeToken = backend.activeToken;
     this.originalUrl = url;
-    this.position = 0;
+    this.position = backend instanceof XiaomiBackend ? backend.currentPositionSec() : 0;
     this.duration = loaded.duration;
     this.trackSeq = loaded.seq;
     this.playerTrackSeq =
@@ -1856,7 +2290,7 @@ export class OutputHost {
   }
 
   private async loseLinkBody(reason: string): Promise<void> {
-    if (this.mode !== 'dlna' || this.link === 'lost') return;
+    if (!this.ownsTransport || this.link === 'lost') return;
     this.link = 'lost';
     this.playing = false;
     this.sessionToken += 1;
@@ -2053,6 +2487,7 @@ export class OutputHost {
         targets: this.targets(),
         diagnostics: this.diagnostics,
         searching: this.searching,
+        xiaomiAuth: this.deps.xiaomiAuthStatus?.() ?? null,
       },
     });
   }
