@@ -676,6 +676,48 @@ test('历史上传响应缺少逐条结果时视为未确认，保留本机记�
   assert.equal(history.entries.length, 1);
 });
 
+test('墓碑删除返回仅含 bp 游标的真实成功响应时确认云端删除并移除本机记录', async () => {
+  const { recent } = setup();
+  history.entries = [localEntry(32055925, 1000)];
+  let cursor = '1798116923:1798116922:32043945';
+  const removeCalls = [];
+  apiState.removeHistory = async (ids) => {
+    removeCalls.push(ids);
+    const next =
+      cursor === '1798116923:1798116922:32043945'
+        ? '1798117567:1798117567:32055925'
+        : '1798117583:1798117583:32055925';
+    const body = {
+      status: 1,
+      error_code: 0,
+      data: { userid: 658993676, pre_bp: cursor, bp: next },
+    };
+    cursor = next;
+    return body;
+  };
+
+  await recent.removeMany(['32055925']);
+  assert.deepEqual(removeCalls, [[32055925]]);
+  assert.equal(recent.errorMessage, '');
+  assert.equal(recent.deleting, false);
+  assert.equal(recent.retryAvailable, false);
+  assert.equal(recent.removedVersion, 1);
+  assert.equal(history.entries.length, 0);
+
+  // 业务失败（status=0 / error_code 非 0）即使带 bp 也仍视为失败，不删本机
+  history.entries = [localEntry(32055925, 2000)];
+  apiState.removeHistory = async () => ({
+    status: 0,
+    error_code: 20017,
+    msg: '操作频繁',
+    data: { bp: 'cursor-should-not-matter' },
+  });
+  await recent.removeMany(['32055925']);
+  assert.equal(recent.removedVersion, 1);
+  assert.equal(history.entries.length, 1);
+  assert.ok(recent.errorMessage);
+});
+
 test('新的删除与上次失败待重试批次合并，不静默覆盖 pending', async () => {
   const { online, recent } = setup();
   history.entries = [localEntry(1, 1000), localEntry(2, 2000)];

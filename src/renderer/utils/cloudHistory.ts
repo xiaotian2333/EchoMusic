@@ -138,9 +138,11 @@ const isUploadResultFailure = (record: UnknownRecord): boolean => {
 };
 
 /**
- * 校验概念版听歌历史上传（新增/删除共用同一日志接口）的逐条接受结果。
- * 上游整体成功不代表每条都生效：必须确认请求的 mxid 均出现在 uploaded_mix_ids，
- * 或出现在 upload_result 且未被标记失败；无法确认时同样视为失败，避免误删本机记录。
+ * 校验概念版听歌历史上传（新增/删除共用同一日志接口）的接受结果。
+ * 上游成功响应通常只在 data 返回推进后的 bp 游标（如 { userid, pre_bp, bp }），
+ * 并不返回 uploaded_mix_ids / upload_result 逐条回执：此时以业务成功且 bp 非空作为已接受依据
+ * （与 Next youth_playhistory_upload / HistoryRecentSource 的整体确认口径一致）。
+ * 若上游确实返回了 uploaded_mix_ids 或 upload_result，则逐条核对：未全部确认时不删本机。
  */
 export const assertYouthHistoryUploadAccepted = (
   response: unknown,
@@ -168,7 +170,10 @@ export const assertYouthHistoryUploadAccepted = (
   const data = toRecord(body.data) ?? body;
   const uploaded = Array.isArray(data.uploaded_mix_ids) ? data.uploaded_mix_ids : null;
   const results = Array.isArray(data.upload_result) ? data.upload_result : null;
-  if (!uploaded && !results) throw new Error(fallback);
+  if (!uploaded && !results) {
+    if (typeof data.bp === 'string' && data.bp.trim()) return;
+    throw new Error(fallback);
+  }
   const accepted = new Set<number>();
   const failed = new Map<number, string>();
   for (const raw of uploaded ?? []) {
