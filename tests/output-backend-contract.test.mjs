@@ -125,6 +125,25 @@ test('DLNA EOF classification keeps the observed position and rejects duplicate/
   assert.equal((await backend.getState()).positionSec, 120);
 });
 
+test('STOPPED with an empty reported URI is classified by position rather than external takeover', async () => {
+  const { backend, bus } = setup();
+  let ended = 0;
+  let takenOver = 0;
+  bus.on('playback-ended', () => ended++);
+  bus.on('taken-over', () => takenOver++);
+  await backend.load('http://example.test/song');
+  backend.handleLastChange(
+    event({
+      CurrentTrackURI: '',
+      CurrentTrackDuration: '00:02:00',
+      RelativeTimePosition: '00:02:00',
+      TransportState: 'STOPPED',
+    }),
+  );
+  assert.equal(ended, 1);
+  assert.equal(takenOver, 0);
+});
+
 test('user stop and an external URI near the end are not EOF', async () => {
   const { backend, bus } = setup();
   let ended = 0;

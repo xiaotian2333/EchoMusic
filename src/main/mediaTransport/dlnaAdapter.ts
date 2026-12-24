@@ -23,6 +23,7 @@ import {
   advanceGate,
   classifyRemoteStop,
   degradeCapability,
+  detectRemoteLoopRestart,
   shouldEmitPlaybackEnded,
   type CommandResult,
   type EpochGate,
@@ -134,6 +135,9 @@ export class DlnaBackend implements OutputBackendLike {
   private lastKnownState = 'STOPPED';
   private lastKnownPositionSec = 0;
   private positionUpdatedAt = 0;
+  private lastLoadedAt = 0;
+  private lastSeekAt = 0;
+  private lastPlayingPositionSec: number | null = null;
   private lastClassification: StopClassification = {
     kind: 'user-stop',
     proceed: false,
@@ -216,6 +220,9 @@ export class DlnaBackend implements OutputBackendLike {
     this.durationSec = this.trackMeta.durationMs != null ? this.trackMeta.durationMs / 1000 : null;
     this.lastKnownPositionSec = 0;
     this.positionUpdatedAt = this.now();
+    this.lastLoadedAt = this.now();
+    this.lastSeekAt = 0;
+    this.lastPlayingPositionSec = null;
     this.lastKnownState = 'STOPPED';
     this.pendingCommand = 'none';
     this.lastClassification = { kind: 'user-stop', proceed: false };
@@ -242,6 +249,11 @@ export class DlnaBackend implements OutputBackendLike {
     await this.soap(this.avTransportId, 'Play', { InstanceID: '0', Speed: '1' });
     this.pendingCommand = 'none';
     this.lastKnownState = 'PLAYING';
+    this.lastPlayingPositionSec = null;
+    // EOF 后用户手动恢复当前曲（未重新 load）时，允许下一次结束再次上报 EOF。
+    if (this.lastClassification.kind === 'eof') {
+      this.lastClassification = { kind: 'user-stop', proceed: false };
+    }
   }
 
   async pause(): Promise<void> {
@@ -268,6 +280,8 @@ export class DlnaBackend implements OutputBackendLike {
       Target: formatUpnpDuration(timeSec) ?? '00:00:00',
     });
     this.lastKnownPositionSec = timeSec;
+    this.lastSeekAt = this.now();
+    this.lastPlayingPositionSec = null;
   }
 
   async setVolume(volume: number): Promise<void> {
@@ -350,7 +364,12 @@ export class DlnaBackend implements OutputBackendLike {
     eventGate: EpochGate = this.gate,
   ): void {
     if (!acceptsEvent(this.gate, eventGate)) return;
-    if (update.durationSec != null && Number.isFinite(update.durationSec)) {
+    // 设备在切歌/停止边界可能上报 00:00:00 时长，不能覆盖已知的真实时长。
+    if (
+      update.durationSec != null &&
+      Number.isFinite(update.durationSec) &&
+      update.durationSec > 0
+    ) {
       this.durationSec = update.durationSec;
     }
     if (update.positionSec != null && Number.isFinite(update.positionSec)) {
@@ -362,8 +381,43 @@ export class DlnaBackend implements OutputBackendLike {
     const prev = this.lastClassification;
     if (!STOPPED_STATES.has(state)) {
       this.lastKnownState = state;
+      if (state === 'PLAYING') {
+        const positionSec =
+          update.positionSec != null && Number.isFinite(update.positionSec)
+            ? update.positionSec
+            : null;
+        const restarted =
+          this.lastPlayingPositionSec !== null &&
+          detectRemoteLoopRestart({
+            durationSec: this.durationSec,
+            previousPositionSec: this.lastPlayingPositionSec,
+            positionSec,
+            msSinceLoad: this.now() - this.lastLoadedAt,
+            msSinceSeek:
+              this.lastSeekAt > 0 ? this.now() - this.lastSeekAt : Number.POSITIVE_INFINITY,
+            pendingCommand: this.pendingCommand,
+          });
+        if (positionSec !== null) {
+          this.lastPlayingPositionSec = positionSec;
+        }
+        if (restarted) {
+          const next: StopClassification = { kind: 'eof', proceed: true };
+          if (shouldEmitPlaybackEnded(prev, next)) {
+            this.bus.emit('playback-ended', {
+              targetId: this.deps.targetId,
+              trackGeneration: this.gate.trackGeneration,
+              routeEpoch: this.gate.routeEpoch,
+            });
+          }
+          this.lastClassification = next;
+        }
+      } else {
+        // 暂停/过渡等非连续播放状态后重新积累位置样本，避免跨状态比较误判回绕。
+        this.lastPlayingPositionSec = null;
+      }
       return;
     }
+    this.lastPlayingPositionSec = null;
     this.lastKnownState = state;
     const next = classifyRemoteStop({
       currentUri: this.currentUri,
