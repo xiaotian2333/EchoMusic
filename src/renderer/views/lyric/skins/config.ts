@@ -233,6 +233,38 @@ export function validateKtvSettings(values: Record<string, unknown>) {
     errors = ['视频清晰度无效'];
   } else if (!Number.isFinite(fontScale) || fontScale < 0.7 || fontScale > 1.4) {
     errors = ['歌词字号需在 70%~140% 之间'];
+  } else if (values.fontWeightIndex !== undefined) {
+    const weightIndex = Number(values.fontWeightIndex);
+    if (!Number.isInteger(weightIndex) || weightIndex < 0 || weightIndex > 8) {
+      errors = ['歌词字重无效'];
+    }
+  }
+  if (!errors && values.lineSpacingScale !== undefined) {
+    const spacing = Number(values.lineSpacingScale);
+    if (!Number.isFinite(spacing) || spacing < 0.5 || spacing > 2) {
+      errors = ['行间距需在 50%~200% 之间'];
+    }
+  }
+  if (!errors && values.secondarySpacingScale !== undefined) {
+    const secondarySpacing = Number(values.secondarySpacingScale);
+    if (!Number.isFinite(secondarySpacing) || secondarySpacing < 0 || secondarySpacing > 2) {
+      errors = ['副行间距需在 0%~200% 之间'];
+    }
+  }
+  if (!errors && values.wordFadeWidth !== undefined) {
+    const fade = Number(values.wordFadeWidth);
+    if (!Number.isFinite(fade) || fade < 0.05 || fade > 1) {
+      errors = ['渐变宽度需在 0.05~1 之间'];
+    }
+  }
+  if (
+    !errors &&
+    ((values.playedColor !== undefined && !isValidLyricSkinColor(values.playedColor)) ||
+      (values.unplayedColor !== undefined && !isValidLyricSkinColor(values.unplayedColor)) ||
+      (values.secondaryTextColor !== undefined &&
+        !isValidLyricSkinColor(values.secondaryTextColor)))
+  ) {
+    errors = ['歌词颜色格式无效'];
   }
   return { errors };
 }
@@ -268,6 +300,30 @@ export function resolveLyricSkinSecondaryColor(
     : fallback;
 }
 
+/**
+ * KTV 字色解析（对齐 Next LyricColors.ktvPlayed / ktvUnplayed）：
+ * 皮肤显式颜色/封面取色优先；否则沿用全局显式设置（含跟随封面），均未设置时回退 KTV 默认色。
+ */
+export function resolveKtvPlayedColor(
+  skinColor: string,
+  globalColor: string,
+  effectiveGlobalColor: string,
+): string {
+  if (skinColor) return resolveLyricSkinColor(skinColor, KTV_DEFAULT_PLAYED_COLOR);
+  if (globalColor) return effectiveGlobalColor || KTV_DEFAULT_PLAYED_COLOR;
+  return KTV_DEFAULT_PLAYED_COLOR;
+}
+
+export function resolveKtvUnplayedColor(
+  skinColor: string,
+  globalColor: string,
+  effectiveGlobalColor: string,
+): string {
+  if (skinColor) return resolveLyricSkinColor(skinColor, KTV_DEFAULT_UNPLAYED_COLOR);
+  if (globalColor) return effectiveGlobalColor || KTV_DEFAULT_UNPLAYED_COLOR;
+  return KTV_DEFAULT_UNPLAYED_COLOR;
+}
+
 /** 是否启用了自定义副行颜色（显式颜色或封面取色），用于关闭默认半透明叠加。 */
 export function hasCustomLyricSkinSecondaryColor(
   settings: Pick<LyricTextStyleConfig, 'secondaryTextColor' | 'secondaryUseCoverColor'>,
@@ -275,8 +331,27 @@ export function hasCustomLyricSkinSecondaryColor(
   return Boolean(settings.secondaryUseCoverColor || settings.secondaryTextColor);
 }
 
-const LYRIC_SKIN_COLOR_PATTERN =
-  /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|rgba?\(\s*[^)]+\)|hsla?\(\s*[^)]+\))$/i;
+const CSS_NUMBER = '[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)';
+const CSS_PERCENT = `${CSS_NUMBER}%`;
+const CSS_NUM_OR_PCT = `${CSS_NUMBER}%?`;
+const CSS_HUE = `${CSS_NUMBER}(?:deg|rad|grad|turn)?`;
+const CSS_ALPHA = `${CSS_NUMBER}%?`;
+
+// 严格匹配标准 #hex、rgb[a]()、hsl[a]() 数值/百分比/角度语法，拒绝 rgb(foo) 等非法值导致文字透明消失。
+const LYRIC_SKIN_COLOR_PATTERN = new RegExp(
+  `^(?:` +
+    `#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})` +
+    `|rgba?\\(\\s*(?:` +
+    `${CSS_NUM_OR_PCT}\\s*,\\s*${CSS_NUM_OR_PCT}\\s*,\\s*${CSS_NUM_OR_PCT}(?:\\s*,\\s*${CSS_ALPHA})?` +
+    `|${CSS_NUM_OR_PCT}\\s+${CSS_NUM_OR_PCT}\\s+${CSS_NUM_OR_PCT}(?:\\s*\\/\\s*${CSS_ALPHA})?` +
+    `)\\s*\\)` +
+    `|hsla?\\(\\s*(?:` +
+    `${CSS_HUE}\\s*,\\s*${CSS_PERCENT}\\s*,\\s*${CSS_PERCENT}(?:\\s*,\\s*${CSS_ALPHA})?` +
+    `|${CSS_HUE}\\s+${CSS_PERCENT}\\s+${CSS_PERCENT}(?:\\s*\\/\\s*${CSS_ALPHA})?` +
+    `)\\s*\\)` +
+    `)$`,
+  'i',
+);
 
 /**
  * 颜色合法性校验：空字符串（跟随全局）与旧版 `__cover__` 哨兵视为合法，

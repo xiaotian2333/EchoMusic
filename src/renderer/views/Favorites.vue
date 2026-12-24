@@ -1179,8 +1179,7 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                         >歌手
                         <span class="count-slot"
                           ><Badge
-                            v-if="followedSingers.length > 0"
-                            :count="followedSingers.length" /></span
+                            :count="followedLoaded ? followedSingers.length : undefined" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="users">
@@ -1188,31 +1187,25 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                         >用户
                         <span class="count-slot"
                           ><Badge
-                            v-if="followedUsers.length > 0"
-                            :count="followedUsers.length" /></span
+                            :count="followedLoaded ? followedUsers.length : undefined" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="albums">
                       <span class="badge-label"
-                        >专辑
-                        <span class="count-slot"
-                          ><Badge v-if="musicAlbums.length > 0" :count="musicAlbums.length" /></span
+                        >专辑 <span class="count-slot"><Badge :count="musicAlbums.length" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="audiobooks">
                       <span class="badge-label"
                         >有声
-                        <span class="count-slot"
-                          ><Badge
-                            v-if="audiobookAlbums.length > 0"
-                            :count="audiobookAlbums.length" /></span
+                        <span class="count-slot"><Badge :count="audiobookAlbums.length" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="videos">
                       <span class="badge-label"
                         >视频
                         <span class="count-slot"
-                          ><Badge v-if="videosTotal > 0" :count="videosTotal" /></span
+                          ><Badge :count="videosLoaded ? videosTotal : undefined" /></span
                       ></span>
                     </TabsTrigger>
                   </TabsList>

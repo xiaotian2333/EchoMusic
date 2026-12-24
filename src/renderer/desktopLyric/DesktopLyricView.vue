@@ -557,8 +557,30 @@ const transitionName = computed(() =>
 );
 
 // 切换译文/音译开关时立即隐藏正在离场淡出的旧副歌词（对齐 Next 清空离场快照），主歌词行过渡不受影响。
+// CSS 离场过渡为 220ms，留出宽裕兜底并在 TransitionGroup @after-leave 时按需提前清理。
+const SECONDARY_LEAVE_CLEAR_FALLBACK_MS = 320;
 const clearDepartingSecondary = ref(false);
 let clearDepartingSecondaryTimer: ReturnType<typeof setTimeout> | null = null;
+const resetClearDepartingSecondary = () => {
+  if (clearDepartingSecondaryTimer) {
+    clearTimeout(clearDepartingSecondaryTimer);
+    clearDepartingSecondaryTimer = null;
+  }
+  clearDepartingSecondary.value = false;
+};
+const handleLyricAfterLeave = (element: Element) => {
+  if (!clearDepartingSecondary.value) return;
+  if (element.getAttribute('data-lyric-kind') !== 'secondary') return;
+  const container = element.parentElement;
+  if (
+    container?.querySelector(
+      ".lyric-slide-leave-active[data-lyric-kind='secondary'], .lyric-slide-vertical-leave-active[data-lyric-kind='secondary']",
+    )
+  ) {
+    return;
+  }
+  resetClearDepartingSecondary();
+};
 watch(lyricsMode, (nextMode, prevMode) => {
   if (nextMode === prevMode) return;
   clearDepartingSecondary.value = true;
@@ -566,13 +588,10 @@ watch(lyricsMode, (nextMode, prevMode) => {
   clearDepartingSecondaryTimer = setTimeout(() => {
     clearDepartingSecondary.value = false;
     clearDepartingSecondaryTimer = null;
-  }, 240);
+  }, SECONDARY_LEAVE_CLEAR_FALLBACK_MS);
 });
 onBeforeUnmount(() => {
-  if (clearDepartingSecondaryTimer) {
-    clearTimeout(clearDepartingSecondaryTimer);
-    clearDepartingSecondaryTimer = null;
-  }
+  resetClearDepartingSecondary();
 });
 
 // ── 行高计算 ──
@@ -1780,6 +1799,7 @@ onBeforeUnmount(() => {
       data-echo-lyric-scroller="desktop"
       :data-echo-lyric-current-index="currentIndex"
       :data-echo-lyric-scroll-index="visibleCurrentIndex"
+      @after-leave="handleLyricAfterLeave"
     >
       <div
         v-for="(line, index) in renderLyricLines"

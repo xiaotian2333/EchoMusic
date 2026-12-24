@@ -963,14 +963,13 @@ export const useFavoriteClassificationsStore = defineStore('favoriteClassificati
       isLoaded: () => playlistStore.favoritesLoaded,
       isLoading: () => playlistStore.favoritesLoading,
       refreshFavorites: () => {
-        // 与 Favorites.vue 刷新顺序一致：喜爱歌单未就绪时先拉歌单列表（内部会补拉喜爱歌曲），
-        // 避免直接调 fetchLikedPlaylistSongs 命中空歌单分支把 favoritesLoaded 错置为 true 并清空收藏。
+        // 喜爱歌单元数据尚未拿到 listId 时（即便已有 queryId）统一先拉用户歌单（内部会补拉喜爱歌曲），
+        // 避免仅有 queryId 时静默空操作或直接调 fetchLikedPlaylistSongs 命中空歌单分支清空收藏。
         void (async () => {
-          if (!playlistStore.likedPlaylistQueryId && !playlistStore.likedPlaylistListId) {
+          if (!playlistStore.likedPlaylistListId) {
             await playlistStore.fetchUserPlaylists();
             return;
           }
-          if (!playlistStore.likedPlaylistListId) return;
           await playlistStore.fetchLikedPlaylistSongs(true);
         })().catch(() => {});
       },

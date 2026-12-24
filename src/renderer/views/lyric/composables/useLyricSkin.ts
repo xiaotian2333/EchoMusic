@@ -43,6 +43,15 @@ const mergePreservedFields = <T extends Record<string, unknown>>(
   return { ...extra, ...normalized } as T;
 };
 
+export interface UseLyricSkinOptions {
+  validate?: LyricsSkinSettings['validate'];
+  /**
+   * 局部设置子组件（如 LyricTextStyleSettings）只声明皮肤字段的子集，
+   * 显式开启后读写时透传同皮肤的其它已存字段；全量皮肤默认关闭以清理未知脏键。
+   */
+  preserveExtraFields?: boolean;
+}
+
 export interface LyricSkinHandle<T extends Record<string, unknown> = Record<string, unknown>> {
   key: Ref<string>;
   settings: ComputedRef<T>;
@@ -58,13 +67,18 @@ export interface LyricSkinHandle<T extends Record<string, unknown> = Record<stri
 export function useLyricSkin<T extends Record<string, unknown> = Record<string, unknown>>(
   skinKey: string | Ref<string>,
   defaults: T,
-  validate?: LyricsSkinSettings['validate'],
+  validateOrOptions?: LyricsSkinSettings['validate'] | UseLyricSkinOptions,
 ): LyricSkinHandle<T> {
   const settingStore = useSettingStore();
+  const validate =
+    typeof validateOrOptions === 'function' ? validateOrOptions : validateOrOptions?.validate;
+  const preserveExtraFields =
+    typeof validateOrOptions === 'object' && Boolean(validateOrOptions?.preserveExtraFields);
   const key = computed(() => (typeof skinKey === 'string' ? skinKey : skinKey.value));
   const settings = computed<T>(() => {
     const stored = settingStore.lyricsPageSkinConfigs[key.value];
-    return mergePreservedFields(defaults, normalizeLyricSkinSettings(defaults, stored), stored);
+    const normalized = normalizeLyricSkinSettings(defaults, stored);
+    return preserveExtraFields ? mergePreservedFields(defaults, normalized, stored) : normalized;
   });
 
   const patch = (patchData: Partial<T>): { ok: boolean; errors?: string[] } => {
@@ -75,11 +89,10 @@ export function useLyricSkin<T extends Record<string, unknown> = Record<string, 
       const errors = (result as { errors?: string[] }).errors;
       if (errors?.length) return { ok: false, errors };
     }
-    const next = mergePreservedFields(
-      defaults,
-      normalizeLyricSkinSettings(defaults, rawNext),
-      rawNext,
-    );
+    const normalized = normalizeLyricSkinSettings(defaults, rawNext);
+    const next = preserveExtraFields
+      ? mergePreservedFields(defaults, normalized, rawNext)
+      : normalized;
     const overrides: Record<string, unknown> = {};
     for (const [itemKey, itemValue] of Object.entries(next)) {
       if (!sameSkinValue(itemValue, defaults[itemKey as keyof T])) {

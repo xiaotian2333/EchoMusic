@@ -591,22 +591,23 @@ fn open(
     seq: u64,
     interrupt: Arc<AtomicBool>,
 ) -> Result<decoder::DecoderData, String> {
-    if let Some(input) = &source.shared_input {
-        return decoder::DecoderData::open_shared_input(
+    let decoder = if let Some(input) = &source.shared_input {
+        decoder::DecoderData::open_shared_input(
             input,
             source.ordinal,
             interrupt,
             config.packet_cache_options_for_url(&source.url),
-        );
-    }
-    let decoder = open_decoder_with_interrupt(
-        source.url.clone(),
-        source.ordinal,
-        None,
-        interrupt,
-        config.packet_cache_options_for_url(&source.url),
-        &config.stream_options().for_sequence(seq),
-    )?;
+        )?
+    } else {
+        open_decoder_with_interrupt(
+            source.url.clone(),
+            source.ordinal,
+            None,
+            interrupt,
+            config.packet_cache_options_for_url(&source.url),
+            &config.stream_options().for_sequence(seq),
+        )?
+    };
     if decoder.is_live() {
         return Err("live inputs cannot be aligned to a file timeline".into());
     }

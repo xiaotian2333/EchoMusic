@@ -11,9 +11,21 @@ const require = createRequire(import.meta.url);
 const root = resolve('.');
 const fixture = {};
 const stubs = {
-  '@/stores/lyric': 'export const useLyricStore = () => fixture.lyric;',
+  '@/stores/lyric': `
+    export const LYRIC_COVER_COLOR_VALUE = '__cover__';
+    export const useLyricStore = () => fixture.lyric;
+  `,
   '@/stores/player': 'export const usePlayerStore = () => fixture.player;',
-  '@/stores/setting': 'export const useSettingStore = () => fixture.settings;',
+  '@/stores/setting': `
+    export const LYRIC_PAGE_INK = '#111111';
+    export const resolveLyricPageIsDark = (_mode, isDark) => isDark;
+    export const useSettingStore = () => fixture.settings;
+  `,
+  '@/stores/theme': 'export const useThemeStore = () => ({ isDark: true, coverColor: "#123456" });',
+  '@/utils/color': `
+    export const DEFAULT_ACCENT = '#2442ff';
+    export const getNormalizedAccent = (color) => color;
+  `,
   '@/composables/usePlayerControls': 'export const usePlayerControls = () => fixture.controls;',
   '@/utils/pageFreeze': `
     export const isPageFrozen = () => fixture.frozen;
@@ -46,37 +58,6 @@ const stubs = {
   `,
   './composables/useLyricSkin':
     'import { computed } from "vue"; export const useLyricSkin = () => ({ settings: computed(() => fixture.skinSettings) });',
-  './skins/config': `
-    export const HOST_SKIN_KEYS = { ktv: 'host:ktv' };
-    export const KTV_DEFAULT_PLAYED_COLOR = '#2442ff';
-    export const KTV_DEFAULT_UNPLAYED_COLOR = '#ffffff';
-    export const KTV_SECONDARY_COLOR_FALLBACK = 'rgb(255 255 255 / 90%)';
-    export const LYRIC_SKIN_KTV_DEFAULTS = {
-      backgroundVideo: true,
-      videoQuality: 2,
-      videoFit: false,
-      fontScale: 1,
-      fontWeightIndex: 8,
-      playedColor: '',
-      unplayedColor: '',
-      secondaryTextColor: '',
-      secondaryUseCoverColor: false,
-      lineSpacingScale: 1,
-      secondarySpacingScale: 1,
-      highRefreshRate: false,
-      wordFadeWidth: 0.05,
-    };
-    export const lyricSkinFontWeight = (index) => {
-      const weights = [100, 200, 300, 400, 500, 600, 700, 800, 900];
-      return weights[Number.isFinite(Number(index)) ? Math.round(Number(index)) : 8] ?? 900;
-    };
-    export const resolveLyricSkinColor = (value, fallback) =>
-      value === '__cover__' ? '#123456' : value || fallback;
-    export const resolveLyricSkinSecondaryColor = (settings, fallback) =>
-      settings.secondaryUseCoverColor
-        ? '#123456'
-        : settings.secondaryTextColor || fallback;
-  `,
 };
 
 const bundle = await build({
@@ -656,4 +637,75 @@ test('有其他歌曲音效时点击原声先退回原声，再点击才调整�
     ['balance', 1],
   ]);
   assert.equal(accompaniment.props['aria-pressed'], true);
+});
+
+test('KTV 渐变蒙版按整句连续前沿计算，单字对称无死区且字间平滑衔接', async (t) => {
+  const originalWindow = globalThis.window;
+  globalThis.window = {
+    getComputedStyle: () => ({ fontSize: '50px' }),
+  };
+  t.after(() => {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  });
+
+  const { tree } = setup(t);
+  fixture.glyphWidths = { 测: 50, 试: 50 };
+  const maskOf = (rootNode) =>
+    flatten(rootNode)
+      .filter((item) => hasClass(item, 'ktv-line-fill'))
+      .map((item) => ({
+        edge: item.style.props['--ktv-mask-edge'],
+        half: item.style.props['--ktv-mask-half'],
+      }));
+
+  // 1. 单字句：wordFadeWidth = 0.5（fade = 30px）与 1.0（fade = 60px）在 filled=0 / 0.5 / 1 时完全对称无死区
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: '测',
+      characters: [{ text: '测', startTime: 0, endTime: 1000 }],
+    },
+  ];
+  for (const [fadeWidth, expectedHalf, expectedStart, expectedMid, expectedEnd] of [
+    [0.5, '30.00%', '-30.00%', '50.00%', '130.00%'],
+    [1.0, '60.00%', '-60.00%', '50.00%', '160.00%'],
+  ]) {
+    fixture.skinSettings.wordFadeWidth = fadeWidth;
+    await seek(0);
+    assert.deepEqual(maskOf(tree), [{ edge: expectedStart, half: expectedHalf }]);
+    await seek(500);
+    assert.deepEqual(maskOf(tree), [{ edge: expectedMid, half: expectedHalf }]);
+    await seek(1000);
+    assert.deepEqual(maskOf(tree), [{ edge: expectedEnd, half: expectedHalf }]);
+  }
+
+  // 2. 多字句：第 0 字刚结束时，两字共享同一连续前沿（第 0 字 100%，第 1 字 0%），无断层
+  fixture.skinSettings.wordFadeWidth = 0.5;
+  fixture.lyric.displayLines = [
+    {
+      time: 0,
+      text: '测试',
+      characters: [
+        { text: '测', startTime: 0, endTime: 1000 },
+        { text: '试', startTime: 1000, endTime: 2000 },
+      ],
+    },
+  ];
+  await seek(1000);
+  assert.deepEqual(maskOf(tree), [
+    { edge: '100.00%', half: '30.00%' },
+    { edge: '0.00%', half: '30.00%' },
+  ]);
+  await seek(2000);
+  assert.deepEqual(maskOf(tree), [
+    { edge: '230.00%', half: '30.00%' },
+    { edge: '130.00%', half: '30.00%' },
+  ]);
+
+  // 3. 验证真实 skins/config 的 KTV 字色解析已接入组件样式
+  fixture.skinSettings.playedColor = '__cover__';
+  await flush();
+  const rootEl = flatten(tree).find((item) => hasClass(item, 'ktv-mode'));
+  assert.equal(rootEl.props.style['--ktv-played-color'], '#123456');
 });

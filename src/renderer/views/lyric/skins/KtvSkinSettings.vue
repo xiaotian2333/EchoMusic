@@ -9,15 +9,15 @@ import ColorPickerDialog from '@/components/ui/ColorPickerDialog.vue';
 import { useLyricSkin } from '../composables/useLyricSkin';
 import {
   HOST_SKIN_KEYS,
-  KTV_DEFAULT_PLAYED_COLOR,
-  KTV_DEFAULT_UNPLAYED_COLOR,
   KTV_SECONDARY_COLOR_FALLBACK,
   KTV_VIDEO_FIT_OPTIONS,
   KTV_VIDEO_QUALITY_OPTIONS,
   LYRIC_FONT_WEIGHTS,
   LYRIC_SKIN_KTV_DEFAULTS,
-  resolveLyricSkinColor,
+  resolveKtvPlayedColor,
+  resolveKtvUnplayedColor,
   resolveLyricSkinSecondaryColor,
+  validateKtvSettings,
   type LyricSkinConfigKtv,
 } from './config';
 import { LYRIC_COVER_COLOR_VALUE, useLyricStore } from '@/stores/lyric';
@@ -30,6 +30,7 @@ import {
 const { settings, patch } = useLyricSkin<LyricSkinConfigKtv>(
   HOST_SKIN_KEYS.ktv,
   LYRIC_SKIN_KTV_DEFAULTS,
+  validateKtvSettings,
 );
 const lyricStore = useLyricStore();
 const lyricIsDark = useLyricPageIsDark();
@@ -44,24 +45,20 @@ const secondarySpacingLabel = computed(
 );
 const wordFadeWidthLabel = computed(() => settings.value.wordFadeWidth.toFixed(2));
 
-// KTV 字色语义对齐 Next LyricColors.ktvPlayed/ktvUnplayed：
-// 皮肤显式颜色 > 皮肤封面取色 > 全局显式颜色 / 全局封面取色；都为默认时回退 KTV 固定默认色。
-const resolvedPlayedColor = computed(() => {
-  const skin = settings.value.playedColor;
-  if (skin) return resolveLyricSkinColor(skin, KTV_DEFAULT_PLAYED_COLOR);
-  if (lyricStore.playedColor) {
-    return lyricStore.effectivePlayedColor || KTV_DEFAULT_PLAYED_COLOR;
-  }
-  return KTV_DEFAULT_PLAYED_COLOR;
-});
-const resolvedUnplayedColor = computed(() => {
-  const skin = settings.value.unplayedColor;
-  if (skin) return resolveLyricSkinColor(skin, KTV_DEFAULT_UNPLAYED_COLOR);
-  if (lyricStore.unplayedColor) {
-    return lyricStore.effectiveUnplayedColor || KTV_DEFAULT_UNPLAYED_COLOR;
-  }
-  return KTV_DEFAULT_UNPLAYED_COLOR;
-});
+const resolvedPlayedColor = computed(() =>
+  resolveKtvPlayedColor(
+    settings.value.playedColor,
+    lyricStore.playedColor,
+    lyricStore.effectivePlayedColor,
+  ),
+);
+const resolvedUnplayedColor = computed(() =>
+  resolveKtvUnplayedColor(
+    settings.value.unplayedColor,
+    lyricStore.unplayedColor,
+    lyricStore.effectiveUnplayedColor,
+  ),
+);
 const resolvedSecondaryColor = computed(() =>
   resolveLyricSkinSecondaryColor(settings.value, KTV_SECONDARY_COLOR_FALLBACK),
 );

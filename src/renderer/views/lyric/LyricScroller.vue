@@ -143,10 +143,10 @@ const activeYrcBgStyle = computed(
   () =>
     `linear-gradient(to right, ${effectivePlayedColor.value} 50%, ${effectiveUnplayedColor.value} 50%)`,
 );
-// 副行配置了自定义颜色时，副行逐字高亮固定使用该颜色，避免回落到全局已播/未播色。
+// 副行配置了自定义颜色时，已播使用该颜色、未播使用同色降低透明度，保留逐字扫色进度对比。
 const secondaryYrcBgStyle = computed(() =>
   hasCustomSecondaryColor.value
-    ? `linear-gradient(to right, ${customSecondaryColor.value} 50%, ${customSecondaryColor.value} 50%)`
+    ? `linear-gradient(to right, ${customSecondaryColor.value} 50%, color-mix(in srgb, ${customSecondaryColor.value} 55%, transparent) 50%)`
     : activeYrcBgStyle.value,
 );
 

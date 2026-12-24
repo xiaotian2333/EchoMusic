@@ -246,6 +246,7 @@ onBeforeUnmount(() => {
 /* videoFit = true（完整显示）：按 Next AlbumVideo.fit 语义保留完整画面，空余区域露出底色 */
 .lyric-ktv-bg.is-contain .lyric-ktv-bg-video {
   object-fit: contain;
+  background: transparent;
 }
 
 /* 压暗层：保证 KTV 白色/蓝色描边歌词在亮画面上仍有足够对比度 */

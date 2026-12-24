@@ -336,7 +336,7 @@ watch(
           type="button"
           variant="secondary"
           class="copy-all-btn"
-          :disabled="!hasLines"
+          :disabled="!allCopyText"
           @click="handleCopyAll"
         >
           <Icon :icon="iconCopy" width="14" height="14" class="copy-icon-gap" />
@@ -349,7 +349,7 @@ watch(
         <Button
           type="button"
           class="copy-confirm-btn"
-          :disabled="selectedCount === 0"
+          :disabled="selectedCount === 0 || !copyText"
           @click="handleCopy"
         >
           <Icon :icon="iconCopy" width="14" height="14" class="copy-icon-gap" />

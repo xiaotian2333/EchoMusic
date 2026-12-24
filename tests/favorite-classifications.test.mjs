@@ -1214,6 +1214,14 @@ test('store 重试刷新收藏遵循先歌单列表后喜爱歌曲顺序，不�
   assert.deepEqual(calls, ['fetchUserPlaylists']);
   assert.equal(playlist.favoritesLoaded, false, '缺少歌单 ID 时不应误置 favoritesLoaded');
 
+  // 仅有 queryId 尚未拿到 listId 时也必须先拉取用户歌单补齐，不能静默空操作
+  calls.length = 0;
+  playlist.likedPlaylistQueryId = 'L1';
+  playlist.likedPlaylistListId = null;
+  store.retry();
+  await until(() => calls.length > 0);
+  assert.deepEqual(calls, ['fetchUserPlaylists']);
+
   // 喜爱歌单 ID 已就位但收藏仍未加载完成时再点重试，直接强刷喜爱歌曲
   calls.length = 0;
   store.retry();
@@ -1492,4 +1500,100 @@ test('IndexedDB 缓存先清完过期游标再写入与统计淘汰，不误删�
   ]);
   assert.equal(openCount, 1, 'IndexedDB 连接应复用单例，只 open 一次');
   assert.equal(closeCount, 0, '常驻连接不应每次操作后 close');
+});
+
+test('IndexedDB 事务异常与 onblocked 迟到 onsuccess 均主动关闭连接，避免句柄泄漏', async () => {
+  const closed = [];
+  let pendingBlockedReq = null;
+  let openSeq = 0;
+
+  const makeDb = (id, failTx = false) => ({
+    id,
+    objectStoreNames: { contains: () => true },
+    transaction() {
+      const tx = {
+        objectStore: () => ({
+          index: () => ({
+            getAll: () => ({ onsuccess: null, result: [] }),
+          }),
+          get: () => ({ onsuccess: null, result: undefined }),
+        }),
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+      };
+      if (failTx) {
+        queueMicrotask(() => tx.onerror?.());
+      } else {
+        queueMicrotask(() => tx.oncomplete?.());
+      }
+      return tx;
+    },
+    close() {
+      closed.push(id);
+    },
+  });
+
+  const fakeIndexedDB = {
+    open() {
+      openSeq += 1;
+      const seq = openSeq;
+      const req = {
+        result: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+        onupgradeneeded: null,
+      };
+      if (seq === 1) {
+        pendingBlockedReq = req;
+        queueMicrotask(() => req.onblocked?.());
+      } else if (seq === 2) {
+        queueMicrotask(() => {
+          req.result = makeDb('db-fail', true);
+          req.onsuccess?.();
+        });
+      } else {
+        queueMicrotask(() => {
+          req.result = makeDb('db-ok', false);
+          req.onsuccess?.();
+        });
+      }
+      return req;
+    },
+  };
+  const fakeKeyRange = {
+    only: (value) => ({ type: 'only', value }),
+    upperBound: (value) => ({ type: 'upperBound', value }),
+  };
+
+  const module = { exports: {} };
+  const code = transformSync(
+    readFileSync(
+      new URL('../src/renderer/utils/favoriteClassificationCache.ts', import.meta.url),
+      'utf8',
+    ),
+    { loader: 'ts', format: 'cjs', target: 'es2022' },
+  ).code;
+  new Function('require', 'module', 'exports', 'indexedDB', 'IDBKeyRange', code)(
+    () => ({}),
+    module,
+    module.exports,
+    fakeIndexedDB,
+    fakeKeyRange,
+  );
+  const storage = module.exports.indexedDbClassificationCache;
+
+  // 1. 首次 open 触发 onblocked 返回空，随后迟到 onsuccess 必须立刻关闭多余连接
+  assert.deepEqual(await storage.read(7, []), []);
+  pendingBlockedReq.result = makeDb('db-blocked-late', false);
+  pendingBlockedReq.onsuccess?.();
+  assert.deepEqual(closed, ['db-blocked-late']);
+
+  // 2. 事务 onerror 后不仅清除缓存，也主动 close() 故障连接，下次重新 open 健康连接
+  assert.deepEqual(await storage.read(7, []), []);
+  assert.deepEqual(closed, ['db-blocked-late', 'db-fail']);
+  assert.deepEqual(await storage.read(7, []), []);
+  assert.equal(openSeq, 3);
+  assert.deepEqual(closed, ['db-blocked-late', 'db-fail']);
 });

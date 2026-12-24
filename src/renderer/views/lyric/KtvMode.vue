@@ -12,12 +12,11 @@ import { extractStaticLyricLines } from '../../../shared/lyrics';
 import { useLyricSkin } from './composables/useLyricSkin';
 import {
   HOST_SKIN_KEYS,
-  KTV_DEFAULT_PLAYED_COLOR,
-  KTV_DEFAULT_UNPLAYED_COLOR,
   KTV_SECONDARY_COLOR_FALLBACK,
   LYRIC_SKIN_KTV_DEFAULTS,
   lyricSkinFontWeight,
-  resolveLyricSkinColor,
+  resolveKtvPlayedColor,
+  resolveKtvUnplayedColor,
   resolveLyricSkinSecondaryColor,
   type LyricSkinConfigKtv,
 } from './skins/config';
@@ -52,24 +51,20 @@ const wordFadeWidth = computed(() => {
   return Number.isFinite(value) ? Math.min(1, Math.max(0.05, value)) : 0.05;
 });
 
-// KTV 字色语义对齐 Next LyricColors.ktvPlayed/ktvUnplayed：
-// 皮肤显式颜色/封面取色优先；否则沿用全局设置（含跟随封面），都未设置时回退 KTV 默认色。
-const resolvedPlayedColor = computed(() => {
-  const skin = settings.value.playedColor;
-  if (skin) return resolveLyricSkinColor(skin, KTV_DEFAULT_PLAYED_COLOR);
-  if (lyricStore.playedColor) {
-    return lyricStore.effectivePlayedColor || KTV_DEFAULT_PLAYED_COLOR;
-  }
-  return KTV_DEFAULT_PLAYED_COLOR;
-});
-const resolvedUnplayedColor = computed(() => {
-  const skin = settings.value.unplayedColor;
-  if (skin) return resolveLyricSkinColor(skin, KTV_DEFAULT_UNPLAYED_COLOR);
-  if (lyricStore.unplayedColor) {
-    return lyricStore.effectiveUnplayedColor || KTV_DEFAULT_UNPLAYED_COLOR;
-  }
-  return KTV_DEFAULT_UNPLAYED_COLOR;
-});
+const resolvedPlayedColor = computed(() =>
+  resolveKtvPlayedColor(
+    settings.value.playedColor,
+    lyricStore.playedColor,
+    lyricStore.effectivePlayedColor,
+  ),
+);
+const resolvedUnplayedColor = computed(() =>
+  resolveKtvUnplayedColor(
+    settings.value.unplayedColor,
+    lyricStore.unplayedColor,
+    lyricStore.effectiveUnplayedColor,
+  ),
+);
 const secondaryColor = computed(() =>
   resolveLyricSkinSecondaryColor(settings.value, KTV_SECONDARY_COLOR_FALLBACK),
 );
@@ -194,7 +189,7 @@ const textSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 let layoutObserver: ResizeObserver | null = null;
 let segmentLayouts: Array<{
   width: number;
-  fragments: Array<{ width: number; box: HTMLElement; fill: HTMLElement }>;
+  fragments: Array<{ width: number; offset: number; box: HTMLElement; fill: HTMLElement }>;
 }> = [];
 /** 当前句实际渲染字号（像素），用于按 Next `fade = max(1, em * 1.2 * wordFadeWidth)` 计算渐变宽度。 */
 let stackFontSize = 0;
@@ -282,15 +277,22 @@ const currentSegments = computed(() => {
 
 const measureSegments = () => {
   stackFontSize = readStackFontSize();
+  let cursor = 0;
   segmentLayouts = Array.from(
     currentLayoutRef.value?.querySelectorAll<HTMLElement>('.ktv-segment') ?? [],
     (segment) => {
       const fragments = Array.from(segment.querySelectorAll<HTMLElement>('.ktv-fragment')).map(
-        (fragment) => ({
-          width: fragment.getBoundingClientRect().width,
-          box: fragment,
-          fill: fragment.querySelector<HTMLElement>('.ktv-line-fill')!,
-        }),
+        (fragment) => {
+          const width = fragment.getBoundingClientRect().width;
+          const offset = cursor;
+          cursor += width;
+          return {
+            width,
+            offset,
+            box: fragment,
+            fill: fragment.querySelector<HTMLElement>('.ktv-line-fill')!,
+          };
+        },
       );
       return { width: fragments.reduce((sum, fragment) => sum + fragment.width, 0), fragments };
     },
@@ -298,21 +300,36 @@ const measureSegments = () => {
 };
 
 const applyProgress = (timelineMs: number) => {
-  // 对齐 Next LyricLine：渐变量以字号为单位，扫光从 -1.5*fade 行进到 width+0.5*fade。
+  // 对齐 Next LyricLine::revealDistance 整句连续前沿语义，并适配 CSS `edge ± fade/2` 蒙版：
+  // 整句首尾各延伸 0.5*fade（总行程 totalWidth + fade），零起唱死区且字间共享同一连续前沿。
   const fade = Math.max(1, stackFontSize * 1.2 * wordFadeWidth.value);
-  currentSegments.value.forEach((segment, index) => {
-    const layout = segmentLayouts[index];
-    if (!layout) return;
-    const { startTime: start, endTime: end } = segment;
+  const segments = currentSegments.value;
+  const segCount = segments.length;
+  let revealDistance = -0.5 * fade;
+  const segmentProgresses: number[] = new Array(segCount);
+
+  for (let i = 0; i < segCount; i += 1) {
+    const { startTime: start, endTime: end } = segments[i];
     const progress =
       timelineMs >= end ? 1 : timelineMs <= start ? 0 : (timelineMs - start) / (end - start);
-    let remaining = layout.width * progress;
+    segmentProgresses[i] = progress;
+    const layout = segmentLayouts[i];
+    if (!layout) continue;
+    const travel =
+      layout.width + (i === 0 ? 0.5 * fade : 0) + (i === segCount - 1 ? 0.5 * fade : 0);
+    revealDistance += travel * progress;
+  }
+
+  for (let i = 0; i < segCount; i += 1) {
+    const layout = segmentLayouts[i];
+    if (!layout) continue;
+    let remaining = layout.width * segmentProgresses[i];
     for (const fragment of layout.fragments) {
       // 一个时间片可能包含多字、多空格或跨行：按真实排版宽度填充，而非按字数估宽。
       const filled = fragment.width > 0 ? Math.min(1, Math.max(0, remaining / fragment.width)) : 0;
       fragment.fill.style.setProperty('--ktv-progress', `${(filled * 100).toFixed(2)}%`);
       if (fragment.width > 0) {
-        const edge = -1.5 * fade + filled * (fragment.width + 2 * fade);
+        const edge = revealDistance - fragment.offset;
         fragment.fill.style.setProperty(
           '--ktv-mask-edge',
           `${((edge / fragment.width) * 100).toFixed(2)}%`,
@@ -324,7 +341,7 @@ const applyProgress = (timelineMs: number) => {
       }
       remaining -= fragment.width;
     }
-  });
+  }
 };
 
 // ── 间奏三点：参考 AMLL 间奏点，三颗圆点按等待时长依次点亮，容器呼吸式缩放 ──

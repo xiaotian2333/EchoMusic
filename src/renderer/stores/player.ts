@@ -1918,10 +1918,9 @@ export const usePlayerStore = defineStore(
           // 切歌加载护栏：file-loaded 之前的 duration 回报（含 setSource 的归零与上一首残留）一律丢弃，
           // 真实时长在 fileLoaded 时从引擎补回
           if (state.awaitingTrackLoad) return;
-          // 卡死恢复 reload 期间，player 会先回报 duration=0，忽略以免进度条最大值瞬间归零
-          if (state.stallRecovering && duration <= 0) return;
-          // 对齐 Next 非正时长护栏：已知正时长时不被打开失败或输出重开的 0 时长覆盖
-          if (duration <= 0 && state.duration > 0) return;
+          if (!Number.isFinite(duration)) return;
+          // 卡死恢复 reload 或已知正时长期间，忽略打开失败/输出重开回报的非正时长，避免进度条瞬间归零
+          if (duration <= 0 && (state.duration > 0 || state.stallRecovering)) return;
           state.duration = duration;
           engine.updateMediaPlaybackState(buildMediaState(state));
           const trackDuration = state.currentTrackSnapshot?.duration ?? 0;

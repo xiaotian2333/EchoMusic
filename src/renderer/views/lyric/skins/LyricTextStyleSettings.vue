@@ -30,6 +30,7 @@ const props = defineProps<{ skinKey: string }>();
 const { settings, patch } = useLyricSkin<LyricTextStyleConfig>(
   props.skinKey,
   LYRIC_TEXT_STYLE_DEFAULTS,
+  { preserveExtraFields: true },
 );
 const lyricStore = useLyricStore();
 const lyricIsDark = useLyricPageIsDark();

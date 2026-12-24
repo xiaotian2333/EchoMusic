@@ -156,10 +156,12 @@ test('Worker 崩溃或构造失败时自动降级主线程整理，postMessage �
   });
 });
 
-test('单个任务 postMessage 失败时仅移除本任务，保留先前在途任务', async () => {
+test('多任务排队时 postMessage 抛错终止 Worker 并结算全部在途任务，避免 Promise 永久挂起', async () => {
+  // 1. 无 fallback：当前任务按原始错误 reject，先前在途任务同步 reject 并允许重建新 Worker
   const instances = [];
   class SelectiveWorker {
     messages = [];
+    terminated = false;
     constructor() {
       instances.push(this);
     }
@@ -168,16 +170,58 @@ test('单个任务 postMessage 失败时仅移除本任务，保留先前在途�
       this.messages.push(value);
     }
     reply(index, resultValue) {
+      if (this.terminated) return;
       this.onmessage({ data: { id: this.messages[index].id, result: resultValue } });
     }
-    terminate() {}
+    terminate() {
+      this.terminated = true;
+    }
   }
   const module = { exports: {} };
   new Function('module', 'exports', 'Worker', code)(module, module.exports, SelectiveWorker);
   const runtime = module.exports.createFavoriteClassificationWorker();
   const first = runtime.classify([], {}, new Map(), '', 1);
+  const firstRejected = assert.rejects(first, /后台服务异常/);
   await assert.rejects(runtime.classify([], {}, new Map(), '', 999), /克隆失败/);
-  instances[0].reply(0, result());
-  await first;
+  await firstRejected;
+  assert.equal(instances[0].terminated, true);
+  // 后续再次请求应自动重建新 Worker
+  const recovered = runtime.classify([], {}, new Map(), '', 2);
+  assert.equal(instances.length, 2);
+  instances[1].reply(0, result());
+  assert.deepEqual(await recovered, result());
   runtime.dispose();
+
+  // 2. 有 fallback：postMessage 抛错时，先前在途任务与当前任务全部降级主线程并成功返回
+  const fallbackInstances = [];
+  class FallbackSelectiveWorker {
+    terminated = false;
+    constructor() {
+      fallbackInstances.push(this);
+    }
+    postMessage(value) {
+      if (value.nowSeconds === 999) throw new Error('克隆失败');
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+  const fallbackModule = { exports: {} };
+  new Function('module', 'exports', 'Worker', code)(
+    fallbackModule,
+    fallbackModule.exports,
+    FallbackSelectiveWorker,
+  );
+  const fallbackRuntime = fallbackModule.exports.createFavoriteClassificationWorker(
+    async (_source, _def, _facts, _key, nowSeconds) => ({
+      ...result(),
+      selectedKey: `fb:${nowSeconds}`,
+    }),
+  );
+  const queued = fallbackRuntime.classify([], {}, new Map(), '', 10);
+  const failed = fallbackRuntime.classify([], {}, new Map(), '', 999);
+  assert.equal(fallbackInstances[0].terminated, true);
+  assert.equal((await queued).selectedKey, 'fb:10');
+  assert.equal((await failed).selectedKey, 'fb:999');
+  fallbackRuntime.dispose();
 });

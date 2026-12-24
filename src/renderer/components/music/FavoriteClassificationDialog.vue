@@ -59,10 +59,13 @@ const layout = computed(() => {
 const chromeHeight = ref(0);
 const measureChrome = () => {
   const body = bodyElement.value;
-  const dialogBody = body?.parentElement;
-  const content = dialogContentElement.value ?? dialogBody?.parentElement ?? null;
+  const dialogBody = body?.parentElement ?? null;
+  // DialogContent 随 activationKey 重建，每次从当前挂载的 body 向上取容器，避免命中已卸载的旧节点。
+  const content = dialogBody?.parentElement ?? null;
+  if (dialogContentElement.value !== content) {
+    dialogContentElement.value = content;
+  }
   if (!dialogBody || !content) return;
-  dialogContentElement.value = content;
   const header = content.querySelector<HTMLElement>('.dialog-header');
   const footer = content.querySelector<HTMLElement>('.dialog-footer');
   const contentStyle = window.getComputedStyle(content);
@@ -139,7 +142,11 @@ useResizeObserver(scroller, () => {
 useResizeObserver(dialogContentElement, () => measureChrome());
 watch(
   bodyElement,
-  () => {
+  (element) => {
+    if (!element) {
+      dialogContentElement.value = null;
+      return;
+    }
     void nextTick(() => {
       measureChrome();
       updateViewport();

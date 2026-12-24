@@ -442,6 +442,8 @@ impl DecoderData {
             return Ok(started.elapsed().as_millis());
         }
 
+        // 一旦开始定位，无论 seek 成功、失败还是取消，都必须丢弃旧位置的预解码首段。
+        self.primed_chunk = None;
         self.seeked_to_end = false;
         self.reader
             .seek(target, SeekMode::Accurate)
@@ -459,8 +461,6 @@ impl DecoderData {
                     )
                 })
             })?;
-        // 读者已经移动；即使紧接取消，也不能保留旧位置的预解码首段。
-        self.primed_chunk = None;
         if is_cancelled() {
             return Err("decoder seek cancelled".to_string());
         }
@@ -475,10 +475,7 @@ impl DecoderData {
 
     /// 校验分轨候选并保留首段 PCM，避免丢弃首帧或为校验重复打开。
     pub(crate) fn prime_stem(&mut self) -> Result<(), String> {
-        let chunk = self
-            .read_chunk()?
-            .filter(|chunk| chunk.frames != 0)
-            .ok_or_else(|| "stem has no playable PCM".to_string())?;
+        let chunk = prime_stem_with(|| self.read_chunk())?;
         self.primed_chunk = Some(chunk);
         Ok(())
     }
@@ -3291,6 +3288,101 @@ mod tests {
         shared.finish_gapless_prepare(epoch);
         assert!(matches!(result, crate::GaplessDecodeResult::NotPrepared));
         assert_eq!(shared.current_decode_generation(), 1);
+    }
+
+    #[test]
+    fn prime_stem_skips_leading_zero_frame_chunks_and_rejects_empty_eof() {
+        let mut queue = std::collections::VecDeque::from([
+            Some(switch_test_chunk(0.0, 0)),
+            Some(switch_test_chunk(0.0, 0)),
+            Some(switch_test_chunk(0.02, 256)),
+        ]);
+        let primed = prime_stem_with(|| Ok(queue.pop_front().flatten())).unwrap();
+        assert_eq!(primed.frames, 256);
+        assert_eq!(primed.pts_secs, Some(0.02));
+
+        let mut empty_only = std::collections::VecDeque::from([Some(switch_test_chunk(0.0, 0))]);
+        let err = prime_stem_with(|| Ok(empty_only.pop_front().flatten())).unwrap_err();
+        assert!(err.contains("no playable PCM"));
+    }
+
+    #[test]
+    fn seek_and_measure_clears_primed_chunk_when_seek_fails_or_cancels() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/ffmpeg-audio/crates/ffmpeg_audio/tests/assets/seek_test.aac");
+        let payload = std::fs::read(&path).expect("fixture aac should be readable");
+        let head = payload[..payload.len().min(8192)].to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || {
+            let mut served_head = false;
+            // 首次请求返回足够解码首帧的前缀并伪报大长度；后续 Range seek 一律返回 500 触发 seek 失败。
+            while !server_stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                if !served_head {
+                    served_head = true;
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/aac\r\nContent-Length: 10000000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.write_all(&head);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let mut decoder = DecoderData::open(
+            format!("http://{addr}/seek-fail.aac"),
+            None,
+            Some(48_000),
+            Arc::new(AtomicBool::new(false)),
+            PacketCacheOptions::default(),
+            &StreamOptions::default(),
+        )
+        .expect("loopback stream should open");
+        decoder.prime_stem().expect("首段可正常预解码");
+        assert!(decoder.primed_chunk.is_some());
+
+        decoder.duration = None;
+        let result = decoder.seek_and_measure(60.0, false, || false);
+        assert!(result.is_err(), "Range 请求失败时 seek 必须报错");
+        assert!(
+            decoder.primed_chunk.is_none(),
+            "seek 失败提前返回时不能残留旧位置的 primed_chunk"
+        );
+        drop(decoder);
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+    }
+}
+
+fn prime_stem_with<F>(mut read_chunk: F) -> Result<DecodedAudioChunk, String>
+where
+    F: FnMut() -> Result<Option<DecodedAudioChunk>, String>,
+{
+    loop {
+        let Some(chunk) = read_chunk()? else {
+            return Err("stem has no playable PCM".to_string());
+        };
+        if chunk.frames != 0 {
+            return Ok(chunk);
+        }
     }
 }
 

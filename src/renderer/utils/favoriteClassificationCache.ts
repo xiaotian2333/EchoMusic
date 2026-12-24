@@ -45,11 +45,28 @@ const forgetDatabase = (db: IDBDatabase) => {
   if (cachedDb === db) cachedDb = null;
 };
 
+// 异常事务、版本变更或重复连接时不仅丢弃缓存引用，也主动关闭句柄避免连接泄漏。
+const closeDatabase = (db: IDBDatabase) => {
+  forgetDatabase(db);
+  try {
+    db.close?.();
+  } catch {
+    // 忽略已关闭连接抛出的异常
+  }
+};
+
 const openDatabase = (): Promise<IDBDatabase | null> => {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (cachedDb) return Promise.resolve(cachedDb);
   if (openingDb) return openingDb;
   const pendingOpen = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const settle = (db: IDBDatabase | null) => {
+      if (settled) return false;
+      settled = true;
+      resolve(db);
+      return true;
+    };
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
@@ -62,18 +79,22 @@ const openDatabase = (): Promise<IDBDatabase | null> => {
       };
       request.onsuccess = () => {
         const db = request.result;
+        // onblocked 已提前以 null 结算后再迟到触发 onsuccess：直接关闭多余连接，不覆写现有实例。
+        if (!settle(db)) {
+          closeDatabase(db);
+          return;
+        }
+        if (cachedDb && cachedDb !== db) {
+          closeDatabase(cachedDb);
+        }
         cachedDb = db;
-        db.onversionchange = () => {
-          forgetDatabase(db);
-          db.close();
-        };
+        db.onversionchange = () => closeDatabase(db);
         db.onclose = () => forgetDatabase(db);
-        resolve(db);
       };
-      request.onerror = () => resolve(null);
-      request.onblocked = () => resolve(null);
+      request.onerror = () => settle(null);
+      request.onblocked = () => settle(null);
     } catch {
-      resolve(null);
+      settle(null);
     }
   }).finally(() => {
     if (openingDb === pendingOpen) openingDb = null;
@@ -154,20 +175,20 @@ export const indexedDbClassificationCache: ClassificationCacheStorage = {
 
           tx.oncomplete = () => resolve(results);
           tx.onerror = () => {
-            forgetDatabase(db);
+            closeDatabase(db);
             resolve(results);
           };
           tx.onabort = () => {
-            forgetDatabase(db);
+            closeDatabase(db);
             resolve(results);
           };
         } catch {
-          forgetDatabase(db);
+          closeDatabase(db);
           resolve([]);
         }
       });
     } catch {
-      forgetDatabase(db);
+      closeDatabase(db);
       return [];
     }
   },
@@ -248,20 +269,20 @@ const writeEntriesNow = async (
 
         tx.oncomplete = () => resolve();
         tx.onerror = () => {
-          forgetDatabase(db);
+          closeDatabase(db);
           resolve();
         };
         tx.onabort = () => {
-          forgetDatabase(db);
+          closeDatabase(db);
           resolve();
         };
       } catch {
-        forgetDatabase(db);
+        closeDatabase(db);
         resolve();
       }
     });
   } catch {
-    forgetDatabase(db);
+    closeDatabase(db);
   }
 };
 

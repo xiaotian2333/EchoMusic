@@ -45,7 +45,7 @@ const setup = () => {
   const script = dialogSource.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
   const code = transformSync(
     script +
-      '\nmodule.exports = { layout, visibleRows, currentName, positioned, scrollbar, scrollTop, viewportHeight, positionOnOpen, updateViewport, setScrollTop };',
+      '\nmodule.exports = { layout, visibleRows, currentName, positioned, scrollbar, bodyElement, dialogContentElement, chromeHeight, bodyHeightLimit, measureChrome, scrollTop, viewportHeight, positionOnOpen, updateViewport, setScrollTop };',
     { loader: 'ts', format: 'cjs' },
   ).code;
   const module = { exports: {} };
@@ -197,4 +197,96 @@ test('收藏页播放、搜索、排序和批量统一使用分类投影与独�
     ['1', '2'],
   );
   assert.equal(writes[0].options.queueId, 'queue:favorites:25:');
+});
+
+test('弹窗关闭销毁旧节点并再次打开时，刷新 dialogContentElement 且按新节点计算 chromeHeight', async () => {
+  const originalWindow = globalThis.window;
+  const styles = new WeakMap();
+  globalThis.window = {
+    getComputedStyle: (el) =>
+      styles.get(el) ?? {
+        paddingTop: '0px',
+        paddingBottom: '0px',
+        marginTop: '0px',
+        marginBottom: '0px',
+      },
+  };
+  const makeDialogTree = ({
+    headerHeight,
+    footerHeight,
+    padTop,
+    padBottom,
+    marginTop,
+    marginBottom,
+  }) => {
+    const header = { offsetHeight: headerHeight };
+    const footer = { offsetHeight: footerHeight };
+    const content = vue.markRaw({
+      querySelector(selector) {
+        if (selector === '.dialog-header') return header;
+        if (selector === '.dialog-footer') return footer;
+        return null;
+      },
+    });
+    const dialogBody = vue.markRaw({ parentElement: content });
+    const body = vue.markRaw({ parentElement: dialogBody });
+    styles.set(content, { paddingTop: `${padTop}px`, paddingBottom: `${padBottom}px` });
+    styles.set(dialogBody, { marginTop: `${marginTop}px`, marginBottom: `${marginBottom}px` });
+    return {
+      body,
+      dialogBody,
+      content,
+      detach() {
+        header.offsetHeight = 0;
+        footer.offsetHeight = 0;
+        styles.set(content, { paddingTop: '0px', paddingBottom: '0px' });
+        styles.set(dialogBody, { marginTop: '0px', marginBottom: '0px' });
+      },
+    };
+  };
+
+  const fixture = setup();
+  try {
+    // 第一次打开：挂载第一代 DialogContent
+    const first = makeDialogTree({
+      headerHeight: 56,
+      footerHeight: 48,
+      padTop: 20,
+      padBottom: 16,
+      marginTop: 8,
+      marginBottom: 12,
+    });
+    fixture.props.open = true;
+    fixture.api.bodyElement.value = first.body;
+    await flush();
+    assert.equal(fixture.api.dialogContentElement.value, first.content);
+    assert.equal(fixture.api.chromeHeight.value, 160);
+
+    // 关闭弹窗：旧 DialogContent 卸载，尺寸归零
+    fixture.props.open = false;
+    fixture.api.bodyElement.value = null;
+    first.detach();
+    await flush();
+    assert.equal(fixture.api.dialogContentElement.value, null);
+
+    // 第二次打开：挂载全新 DialogContent，不能命中已卸载旧节点
+    const second = makeDialogTree({
+      headerHeight: 60,
+      footerHeight: 52,
+      padTop: 24,
+      padBottom: 24,
+      marginTop: 10,
+      marginBottom: 10,
+    });
+    fixture.props.open = true;
+    fixture.api.bodyElement.value = second.body;
+    await flush();
+    assert.equal(fixture.api.dialogContentElement.value, second.content);
+    assert.equal(fixture.api.chromeHeight.value, 180);
+    assert.equal(fixture.api.bodyHeightLimit.value, 640 - 180);
+  } finally {
+    fixture.dispose();
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  }
 });

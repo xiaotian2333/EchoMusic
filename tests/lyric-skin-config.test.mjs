@@ -164,7 +164,19 @@ test('颜色校验过滤脏值并保留旧版 __cover__ 哨兵', () => {
       color,
     );
   }
-  for (const bad of ['red', 'javascript:alert(1)', '#12', 'rgb(', 123]) {
+  for (const bad of [
+    'red',
+    'javascript:alert(1)',
+    '#12',
+    'rgb(',
+    'rgb(foo)',
+    'rgba(1, 2)',
+    'rgb(1, 2, 3, 4, 5)',
+    'rgb(10 20 30 / foo)',
+    'hsl(foo 50% 50%)',
+    'hsl(120, 50, 50)',
+    123,
+  ]) {
     assert.equal(
       normalizeLyricSkinSettings(coverDefaults, { playedColor: bad }).playedColor,
       '',
@@ -298,11 +310,13 @@ test('useLyricSkin 持久化剔除默认值并兼容旧 __cover__ 配置读写',
   assert.equal(legacy.settings.value.lineSpacingScale, 2);
   settingStore.lyricsPageSkinConfigs = {};
 
-  // 局部文本样式默认值读写时保留同皮肤的其它字段（封面动态封面、写真轮播等）
+  // 局部文本样式组件显式开启 preserveExtraFields 时保留同皮肤的其它字段（封面动态封面、写真轮播等）
   settingStore.lyricsPageSkinConfigs = {
     'host:cover': { dynamicAlbumCover: true, fontScale: 1.2 },
   };
-  const textStyles = useLyricSkin('host:cover', config.LYRIC_TEXT_STYLE_DEFAULTS);
+  const textStyles = useLyricSkin('host:cover', config.LYRIC_TEXT_STYLE_DEFAULTS, {
+    preserveExtraFields: true,
+  });
   assert.equal(textStyles.settings.value.dynamicAlbumCover, true);
   textStyles.patch({ lineSpacingScale: 1.5 });
   assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
@@ -314,11 +328,57 @@ test('useLyricSkin 持久化剔除默认值并兼容旧 __cover__ 配置读写',
   assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
     dynamicAlbumCover: true,
   });
+
+  // 全量皮肤默认关闭 preserveExtraFields：读取与写入均清理未知脏键，不透传进运行态与持久化
+  settingStore.lyricsPageSkinConfigs = {
+    'host:cover': { fontScale: 1.2, legacyDirtyKey: 'stale' },
+  };
+  const fullCover = useLyricSkin('host:cover', config.LYRIC_SKIN_COVER_DEFAULTS);
+  assert.equal('legacyDirtyKey' in fullCover.settings.value, false);
+  fullCover.patch({ lineSpacingScale: 1.5 });
+  assert.deepEqual(settingStore.lyricsPageSkinConfigs['host:cover'], {
+    fontScale: 1.2,
+    lineSpacingScale: 1.5,
+  });
   settingStore.lyricsPageSkinConfigs = {};
 });
 
-test('KTV 校验保持清晰度与字号范围', () => {
+test('KTV 字色公共解析与全量字段校验', () => {
+  assert.equal(config.resolveKtvPlayedColor('', '', ''), config.KTV_DEFAULT_PLAYED_COLOR);
+  assert.equal(config.resolveKtvPlayedColor('', '#ff0000', '#ee0000'), '#ee0000');
+  assert.equal(config.resolveKtvPlayedColor('__cover__', '#ff0000', '#ee0000'), 'dark:#123456');
+  assert.equal(config.resolveKtvUnplayedColor('', '', ''), config.KTV_DEFAULT_UNPLAYED_COLOR);
+  assert.equal(config.resolveKtvUnplayedColor('#abcdef', '#111111', '#222222'), '#abcdef');
+
   assert.equal(config.validateKtvSettings({ videoQuality: 2, fontScale: 1 }).errors, undefined);
   assert.ok(config.validateKtvSettings({ videoQuality: 5, fontScale: 1 }).errors?.length);
   assert.ok(config.validateKtvSettings({ videoQuality: 2, fontScale: 1.5 }).errors?.length);
+  assert.ok(
+    config.validateKtvSettings({ videoQuality: 2, fontScale: 1, fontWeightIndex: 9 }).errors
+      ?.length,
+  );
+  assert.ok(
+    config.validateKtvSettings({ videoQuality: 2, fontScale: 1, lineSpacingScale: 3 }).errors
+      ?.length,
+  );
+  assert.ok(
+    config.validateKtvSettings({ videoQuality: 2, fontScale: 1, secondarySpacingScale: -0.1 })
+      .errors?.length,
+  );
+  assert.ok(
+    config.validateKtvSettings({ videoQuality: 2, fontScale: 1, wordFadeWidth: 0.01 }).errors
+      ?.length,
+  );
+  assert.ok(
+    config.validateKtvSettings({ videoQuality: 2, fontScale: 1, playedColor: 'rgb(foo)' }).errors
+      ?.length,
+  );
+  assert.equal(
+    config.validateKtvSettings({
+      ...config.LYRIC_SKIN_KTV_DEFAULTS,
+      playedColor: '#2442ff',
+      wordFadeWidth: 0.5,
+    }).errors,
+    undefined,
+  );
 });

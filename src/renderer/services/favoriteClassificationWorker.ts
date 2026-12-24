@@ -100,9 +100,8 @@ export const createFavoriteClassificationWorker = (fallback?: ClassifyTask) => {
         });
       } catch (error) {
         if (taskId !== undefined) pending.delete(taskId);
-        // 构造 Worker 失败时回退主线程；postMessage 失败则同时释放故障连接
-        worker?.terminate();
-        worker = undefined;
+        // 构造或 postMessage 异常时终止故障 Worker，并统一结算其它在途任务，避免旧 Promise 永久挂起。
+        handleWorkerFailure();
         if (fallbackRun) {
           fallbackRun().then(resolve, reject);
         } else {
