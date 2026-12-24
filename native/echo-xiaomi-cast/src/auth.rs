@@ -6,7 +6,7 @@
 //!   （大整数 nonce 原始字符串提取、连续两次非零码才判二维码过期、`_userIdNeedEncrypt`）
 //!
 //! 安全约束：
-//! - 只允许 http/https 重定向地址；
+//! - 登录换票请求及其 3xx 跳转仅允许 `https:` 的小米白名单域名（`xiaomi.com` / `mi.com` 及其子域）；
 //! - 不把 passToken / serviceToken / ssecurity 写进日志或错误消息。
 
 use std::collections::BTreeMap;
@@ -309,6 +309,23 @@ fn ensure_http_url(url: &Url) -> Result<(), String> {
     Ok(())
 }
 
+/// 登录换票相关 URL 白名单校验：仅允许 `https:` 且主机属于小米域名（xiaomi.com / mi.com 及其子域）。
+/// 用于阻止携带 passToken / clientSign 的请求被重定向到非小米域名或明文 HTTP 地址。
+pub(crate) fn is_allowed_auth_redirect_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https" && crate::qr::is_xiaomi_host(&parsed)
+}
+
+/// 登录换票请求/跳转地址的强校验入口：不满足白名单时直接拒绝，调用方不得发出携带凭据的请求。
+fn ensure_auth_redirect_url(url: &Url) -> Result<(), String> {
+    if !is_allowed_auth_redirect_url(url.as_str()) {
+        return Err("拒绝跳转到非小米安全域名或明文 HTTP 地址".to_string());
+    }
+    Ok(())
+}
+
 pub async fn send_get(
     client: &Client,
     url: &Url,
@@ -373,7 +390,8 @@ pub async fn security_token_service(
         .append_pair("clientSign", &sign);
 
     for _ in 0..MAX_REDIRECTS {
-        ensure_http_url(&url)?;
+        // 每一跳（含首跳）都必须通过 https + 小米域名白名单校验，避免 Cookie / clientSign 外泄。
+        ensure_auth_redirect_url(&url)?;
         // STS 域名可能落在 mi.com 下，对齐 miservice 显式带 userId / deviceId，
         // 同时不放宽 CookieJar 自身的域名作用域。
         let cookie = merge_cookie_headers(&jar.header_for(&url), extra_cookie);
@@ -403,7 +421,7 @@ pub async fn security_token_service(
             let next = url
                 .join(location_header)
                 .map_err(|e| format!("STS Location 解析失败: {e}"))?;
-            ensure_http_url(&next)?;
+            ensure_auth_redirect_url(&next)?;
             url = next;
             continue;
         }
@@ -451,6 +469,10 @@ pub async fn exchange_pass_token(
     c_user_id: &str,
     mut jar: CookieJar,
 ) -> Result<(XiaomiCredentials, CookieJar), String> {
+    // 入口处统一校验 passToken 原始输入，避免换行等控制字符注入 Cookie 头（覆盖循环内每一跳）。
+    if pass_token.chars().any(|c| c.is_ascii_control()) {
+        return Err("passToken 包含非法控制字符".to_string());
+    }
     let uid = user_id.trim();
     let ptk = pass_token.trim();
     if uid.is_empty() || ptk.is_empty() {
@@ -476,6 +498,8 @@ pub async fn exchange_pass_token(
     .map_err(|e| e.to_string())?;
 
     for _ in 0..5 {
+        // 初始请求与每一跳重定向都必须是 https 小米白名单域名，否则不发送含 passToken 的 Cookie。
+        ensure_auth_redirect_url(&url)?;
         let cookie = merge_cookie_headers(&jar.header_for(&url), &explicit_cookie);
         let resp = send_get(client, &url, UA_MIHOME, &cookie, Duration::from_secs(15)).await?;
         let status = resp.status();
@@ -489,7 +513,7 @@ pub async fn exchange_pass_token(
             let next = url
                 .join(location_header)
                 .map_err(|e| format!("serviceLogin Location 解析失败: {e}"))?;
-            ensure_http_url(&next)?;
+            ensure_auth_redirect_url(&next)?;
             url = next;
             continue;
         }
@@ -677,5 +701,70 @@ mod tests {
         let id = pass_token_device_id("12345");
         assert_eq!(id.len(), 16);
         assert_eq!(id, pass_token_device_id("12345"));
+    }
+
+    #[test]
+    fn auth_redirect_url_only_allows_https_xiaomi_hosts() {
+        // 允许：https 协议且为 xiaomi.com / mi.com 及其子域。
+        for raw in [
+            "https://account.xiaomi.com/pass/serviceLogin?sid=micoapi&_json=true",
+            "https://sts.mi.com/sts?a=1",
+            "https://api2.mina.mi.com/sts",
+        ] {
+            assert!(is_allowed_auth_redirect_url(raw), "应允许: {raw}");
+        }
+
+        // 拒绝：明文 http、非小米域名、域名后缀伪装、带 @ 的伪装 authority 与非法协议。
+        for raw in [
+            "http://account.xiaomi.com/pass/serviceLogin",
+            "https://evil.com/redirect",
+            "https://evilxiaomi.com/pass/serviceLogin",
+            "https://xiaomi.com.evil.com/pass/serviceLogin",
+            "https://xiaomi.com@evil.com/",
+            "https://evil.com@account.xiaomi.com/",
+            "https://user:pass@account.xiaomi.com/",
+            "https://evilmi.com/",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            assert!(!is_allowed_auth_redirect_url(raw), "应拒绝: {raw}");
+        }
+    }
+
+    #[test]
+    fn auth_redirect_url_validation_rejects_relative_free_garbage() {
+        // 非法 URL 解析失败时同样拒绝，避免调用方跳过校验。
+        assert!(!is_allowed_auth_redirect_url(""));
+        assert!(!is_allowed_auth_redirect_url("//account.xiaomi.com/sts"));
+    }
+
+    #[tokio::test]
+    async fn exchange_pass_token_rejects_control_chars_in_pass_token() {
+        let client = build_http_client().unwrap();
+        // 含 \r\n 时必须在入口直接拒绝，绝不发出网络请求。
+        let err = exchange_pass_token(
+            &client,
+            "12345",
+            "TOKEN\r\nX-Injected: 1",
+            "device",
+            "",
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "passToken 包含非法控制字符");
+
+        // 仅含空白仍按原有空值提示拒绝。
+        let err_empty = exchange_pass_token(
+            &client,
+            "12345",
+            "   ",
+            "device",
+            "",
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_empty.contains("请填写小米 userId 和 passToken"));
     }
 }

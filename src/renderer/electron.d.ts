@@ -871,6 +871,7 @@ export interface IElectronAPI {
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -892,6 +893,7 @@ export interface IElectronAPI {
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -911,6 +913,7 @@ export interface IElectronAPI {
     disconnect: () => Promise<{
       snapshot?: {
         protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
@@ -924,6 +927,7 @@ export interface IElectronAPI {
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -941,6 +945,7 @@ export interface IElectronAPI {
     setEnabled: (enabled: boolean) => Promise<{
       snapshot?: {
         protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
@@ -962,6 +967,7 @@ export interface IElectronAPI {
     getSession: () => Promise<{
       snapshot?: {
         protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
@@ -980,6 +986,7 @@ export interface IElectronAPI {
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;

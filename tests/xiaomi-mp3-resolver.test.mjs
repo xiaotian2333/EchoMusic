@@ -21,7 +21,7 @@ const compile = (path, dependencies = {}) => {
   return module.exports;
 };
 
-function makeResolverFixture(outputProtocol, defaultQuality = 'flac') {
+function makeResolverFixture(outputProtocol, defaultQuality = 'flac', options = {}) {
   const calls = { merge: [], mp3: [] };
   const { createResolver } = compile('../src/renderer/stores/player/resolver.ts', {
     '@/api/music': {
@@ -32,10 +32,19 @@ function makeResolverFixture(outputProtocol, defaultQuality = 'flac') {
       },
       getSongMp3Url: async (hash, quality) => {
         calls.mp3.push({ hash, quality });
-        const ok = quality === '320' || quality === '128';
+        if (options.getSongMp3Url) return options.getSongMp3Url(hash, quality);
+        if (quality === 'flac') {
+          return {
+            status: 1,
+            url: [`https://cdn.example/${hash}-flac.flac`],
+          };
+        }
         return {
           status: 1,
-          url: ok ? [`https://cdn.example/${hash}-${quality}.mp3`] : [],
+          url:
+            quality === '320' || quality === '128'
+              ? [`https://cdn.example/${hash}-${quality}.mp3`]
+              : [],
         };
       },
       getCloudSongUrl: async () => null,
@@ -59,6 +68,7 @@ function makeResolverFixture(outputProtocol, defaultQuality = 'flac') {
       transformPluginAudioSource: async (_ctx, source) => source,
     },
     '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
+    '../../../shared/xiaomiCast': xiaomiShared,
     './utils': {
       normalizeEffect: (v) => v || 'none',
       normalizeQuality: (v) => v || 'flac',
@@ -72,7 +82,9 @@ function makeResolverFixture(outputProtocol, defaultQuality = 'flac') {
   const state = {
     audioEffect: 'none',
     currentTrackId: 'track-1',
-    currentAudioUrl: 'https://cdn.example/old.ogg',
+    currentAudioUrl: options.currentAudioUrl ?? 'https://cdn.example/old.ogg',
+    currentAudioCandidateUrls: [],
+    currentAudioCandidateSources: [],
     currentResolvedSourceKind: 'catalog',
     currentResolvedAudioQuality: 'flac',
     currentResolvedAudioEffect: 'none',
@@ -90,6 +102,7 @@ function makeResolverFixture(outputProtocol, defaultQuality = 'flac') {
     undefined,
     undefined,
     () => outputProtocol,
+    options.getOutputQualityCeiling,
   );
   return { resolver, calls };
 }
@@ -103,8 +116,23 @@ const track = {
   relateGoods: [{ quality: '128', hash: 'ABCDEF1234567890ABCDEF1234567890' }],
 };
 
-test('小米音箱投放改走 /song/url 解析 MP3，不复用本机 OGG 缓存也不请求聚合 OGG', async () => {
+test('小米非封锁机型偏无损时通过 /song/url 取 FLAC 直链，不复用本机 OGG 缓存也不请求聚合接口', async () => {
   const { resolver, calls } = makeResolverFixture('xiaomi');
+  const result = await resolver.resolveAudioUrl({
+    ...track,
+    audioUrl: 'https://cdn.example/old.ogg',
+  });
+  assert.equal(result.url, `https://cdn.example/${track.hash}-flac.flac`);
+  assert.equal(result.quality, 'flac');
+  assert.equal(result.effect, 'none');
+  assert.deepEqual(calls.mp3, [{ hash: track.hash, quality: 'flac' }]);
+  assert.equal(calls.merge.length, 0, '小米 FLAC 直链命中时不应再调聚合接口拿 OGG');
+});
+
+test('小米封锁机型偏无损时跳过 FLAC，通过 /song/url 解析 320 MP3，不请求聚合 OGG', async () => {
+  const { resolver, calls } = makeResolverFixture('xiaomi', 'flac', {
+    getOutputQualityCeiling: () => '320',
+  });
   const result = await resolver.resolveAudioUrl({
     ...track,
     audioUrl: 'https://cdn.example/old.ogg',
@@ -114,6 +142,49 @@ test('小米音箱投放改走 /song/url 解析 MP3，不复用本机 OGG 缓存
   assert.equal(result.effect, 'none');
   assert.deepEqual(calls.mp3, [{ hash: track.hash, quality: '320' }]);
   assert.equal(calls.merge.length, 0, '小米 MP3 命中时不应再调聚合接口拿 OGG');
+});
+
+test('小米非封锁机型 FLAC 直链返回 OGG 或请求失败时回退 320 MP3', async () => {
+  const oggFixture = makeResolverFixture('xiaomi', 'flac', {
+    getSongMp3Url: async (hash, quality) =>
+      quality === 'flac'
+        ? { status: 1, url: [`https://cdn.example/${hash}-flac.ogg`] }
+        : { status: 1, url: [`https://cdn.example/${hash}-${quality}.mp3`] },
+  });
+  const fallback = await oggFixture.resolver.resolveAudioUrl(track);
+  assert.equal(fallback.quality, '320');
+  assert.equal(fallback.url, `https://cdn.example/${track.hash}-320.mp3`);
+  assert.deepEqual(
+    oggFixture.calls.mp3.map((call) => call.quality),
+    ['flac', '320'],
+  );
+  assert.equal(oggFixture.calls.merge.length, 0);
+
+  const failFixture = makeResolverFixture('xiaomi', 'flac', {
+    getSongMp3Url: async (hash, quality) => {
+      if (quality === 'flac') throw new Error('flac upstream error');
+      return { status: 1, url: [`https://cdn.example/${hash}-${quality}.mp3`] };
+    },
+  });
+  const failed = await failFixture.resolver.resolveAudioUrl(track);
+  assert.equal(failed.quality, '320');
+  assert.equal(failed.url, `https://cdn.example/${track.hash}-320.mp3`);
+  assert.deepEqual(
+    failFixture.calls.mp3.map((call) => call.quality),
+    ['flac', '320'],
+  );
+  assert.equal(failFixture.calls.merge.length, 0);
+});
+
+test('小米投放可复用本机已解析的 FLAC 直链，不重复请求', async () => {
+  const cached = 'https://cdn.example/old.flac';
+  const { resolver, calls } = makeResolverFixture('xiaomi', 'flac', {
+    currentAudioUrl: cached,
+  });
+  const result = await resolver.resolveAudioUrl({ ...track, audioUrl: cached });
+  assert.equal(result.url, cached);
+  assert.equal(result.quality, 'flac');
+  assert.equal(calls.mp3.length, 0);
 });
 
 test('本机播放保持既有聚合取址路径，不调用 /song/url MP3 分支', async () => {

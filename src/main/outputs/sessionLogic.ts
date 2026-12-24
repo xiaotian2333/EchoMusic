@@ -111,12 +111,16 @@ export function detectRemoteLoopRestart(ctx: RemoteLoopRestartContext): boolean 
     return false;
   }
 
-  // 循环后位置不归零而是继续累加：越过总时长 10 秒以上且上一次已到时长仍在 PLAYING。
-  if (pos > duration + 10 && prev >= duration) return true;
+  // 短音频（如不足 10s 的提示音）按比例缩小回退幅度阈值（下限 1s），避免永远无法触发循环检测。
+  const rewindThreshold = Math.min(10, Math.max(1, duration * 0.5));
 
-  // 位置回绕：上一次在结尾 15 秒内，本次回退至少 10 秒且落回开头区间（前 15 秒或前 30% 以内）。
+  // 循环后位置不归零而是继续累加：越过总时长余量且上一次已到时长仍在 PLAYING。
+  if (pos > duration + rewindThreshold && prev >= duration) return true;
+
+  // 位置回绕：上一次在结尾窗口内，本次明显回落且落回开头区间（前 15 秒或前 30% 以内）。
+  const tailWindow = duration < 30 ? Math.max(duration * 0.5, duration - 0.5) : 15;
   const startWindow = Math.min(15, duration * 0.3);
-  return prev >= duration - 15 && prev - pos >= 10 && pos <= startWindow;
+  return prev >= duration - tailWindow && prev - pos >= rewindThreshold && pos <= startWindow;
 }
 
 /** EOF 校验：自然结束只推进一次（配合宿主侧 generation 递增）。 */

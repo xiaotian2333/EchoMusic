@@ -4,6 +4,7 @@ import type { PlayerEngine } from '@/utils/player';
 import type { AudioEffectValue, AudioQualityValue, PlayMode } from '../../types';
 import { buildMediaState, clampNumber, normalizeEffect, normalizeQuality } from './utils';
 import { DEFAULT_PLAYER_VOLUME } from '../../../shared/playback';
+import { isXiaomiQualityAboveHigh } from '../../../shared/xiaomiCast';
 import { getPlaybackIsLoading } from './stateMachine';
 
 export const createAudioManager = (
@@ -20,9 +21,8 @@ export const createAudioManager = (
     state.audioSourceRefreshRequestSeq != null &&
     state.audioSourceRefreshRequestSeq === state.playbackRequestSeq;
 
-  const ABOVE_HIGH320 = new Set(['flac', 'high', 'viper_clear', 'viper_tape', 'viper_atmos']);
   const applyQualityCeiling = (quality: AudioQualityValue): AudioQualityValue =>
-    getQualityCeiling?.() === '320' && ABOVE_HIGH320.has(quality) ? '320' : quality;
+    getQualityCeiling?.() === '320' && isXiaomiQualityAboveHigh(quality) ? '320' : quality;
 
   const normalizeVolume = (value: number, fallback = DEFAULT_PLAYER_VOLUME) => {
     const candidate = Number.isFinite(value) ? value : fallback;

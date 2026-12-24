@@ -1,5 +1,6 @@
 //! MiNA（micoapi）云端接口：设备列表、ubus 调用与鉴权失效自动续期。
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,6 +119,188 @@ async fn do_mina_request(
     Ok(json)
 }
 
+/// 自动续期前的会话快照：记录版本号与凭据标识，用于判断等待互斥锁期间是否已有并发续期、
+/// 重新登录或登出发生。
+#[derive(Clone, Debug)]
+struct RefreshSnapshot {
+    version: u64,
+    user_id: String,
+    service_token: String,
+}
+
+impl RefreshSnapshot {
+    fn capture(version: u64, credentials: &XiaomiCredentials) -> Self {
+        Self {
+            version,
+            user_id: credentials.user_id.clone(),
+            service_token: credentials.service_token.clone(),
+        }
+    }
+
+    /// 当前会话是否仍与快照指向同一份凭据（userId 与 serviceToken 均一致）。
+    fn matches(&self, credentials: &XiaomiCredentials) -> bool {
+        self.user_id == credentials.user_id && self.service_token == credentials.service_token
+    }
+}
+
+/// 拿到续期互斥锁后的决策。
+#[derive(Clone, Debug)]
+enum RefreshGate {
+    /// 会话已被登出，放弃续期。
+    LoggedOut,
+    /// 并发请求已完成续期或期间重新登录，直接复用当前最新凭据重试，不再重复换票。
+    ReuseCurrent(XiaomiCredentials),
+    /// 当前会话仍是发起失败请求时的凭据，需要执行一次 passToken 换票。
+    PerformRefresh,
+}
+
+/// 仅基于会话与版本判断拿锁后是否需要真正换票，不依赖网络，便于单测精确覆盖。
+fn decide_refresh_gate(
+    current_session: Option<&XiaomiCredentials>,
+    current_version: u64,
+    snapshot: &RefreshSnapshot,
+) -> RefreshGate {
+    let Some(current) = current_session else {
+        return RefreshGate::LoggedOut;
+    };
+    if current_version != snapshot.version || !snapshot.matches(current) {
+        return RefreshGate::ReuseCurrent(current.clone());
+    }
+    RefreshGate::PerformRefresh
+}
+
+/// 续期成功后写回会话的结果。
+#[derive(Clone, Debug)]
+enum RefreshApplyOutcome {
+    /// 已写回新凭据；调用方需递增 credentials_version 并用新凭据重试。
+    Written,
+    /// 未写回：会话已被并发续期或重新登录替换，复用当前最新凭据重试。
+    ReuseCurrent(XiaomiCredentials),
+    /// 未写回：会话已登出且无可复用凭据，调用方应返回 AUTH_EXPIRED。
+    Discarded,
+}
+
+/// 续期成功后在会话锁内复核并写回：仅当 slot 仍为 `Some`、版本未被推进且会话仍是快照凭据时
+/// 才允许写入，防止续期在途时用户登出或重新登录后旧账号被“幽灵重新写回”。
+fn apply_refresh_writeback(
+    slot: &mut Option<XiaomiCredentials>,
+    current_version: u64,
+    snapshot: &RefreshSnapshot,
+    refreshed: &XiaomiCredentials,
+) -> RefreshApplyOutcome {
+    let Some(current) = slot.as_ref() else {
+        return RefreshApplyOutcome::Discarded;
+    };
+    // 版本已推进（登出/重新登录/并发更新）或会话凭据已更换：绝不覆盖当前会话。
+    if current_version != snapshot.version || !snapshot.matches(current) {
+        return RefreshApplyOutcome::ReuseCurrent(current.clone());
+    }
+    *slot = Some(refreshed.clone());
+    RefreshApplyOutcome::Written
+}
+
+/// 完成续期决策后的最终动作：带着可用凭据重试原请求，或直接向上返回 AUTH_EXPIRED。
+enum RefreshOutcome {
+    RetryWith(XiaomiCredentials),
+    AuthExpired(String),
+}
+
+/// serviceToken 失效后的自动续期流程：single-flight 互斥 + 登出/版本变更防覆写。
+async fn refresh_session_and_retry(
+    state: &AppState,
+    failed_credentials: &XiaomiCredentials,
+    path: &str,
+    form: Option<&[(String, String)]>,
+) -> Result<Value, String> {
+    // 进入续期时记录会话快照，供拿锁后判断是否已有并发请求完成续期或用户已登出。
+    let snapshot = RefreshSnapshot::capture(
+        state.credentials_version.load(Ordering::SeqCst),
+        failed_credentials,
+    );
+
+    // 锁仅覆盖“判断是否换票 + 换票 + 写回”，重试原请求在锁外执行，避免阻塞其他并发请求。
+    let outcome = {
+        let _guard = state.refresh_lock.lock().await;
+
+        let gate = {
+            let slot = state
+                .session
+                .lock()
+                .map_err(|_| "会话锁已损坏".to_string())?;
+            let current_version = state.credentials_version.load(Ordering::SeqCst);
+            decide_refresh_gate(slot.as_ref(), current_version, &snapshot)
+        };
+
+        match gate {
+            RefreshGate::LoggedOut => RefreshOutcome::AuthExpired(
+                "AUTH_EXPIRED: 登录状态已失效，请重新登录".to_string(),
+            ),
+            RefreshGate::ReuseCurrent(current) => RefreshOutcome::RetryWith(current),
+            RefreshGate::PerformRefresh => {
+                let refreshed = exchange_pass_token(
+                    &state.http,
+                    &failed_credentials.user_id,
+                    &failed_credentials.pass_token,
+                    &failed_credentials.device_id,
+                    &failed_credentials.c_user_id,
+                    Default::default(),
+                )
+                .await;
+                match refreshed {
+                    Ok((new_creds, _)) => {
+                        // 写回前在会话锁内二次复核；写回成功时同步递增版本，保持凭据变更语义一致。
+                        let apply_outcome = {
+                            let mut slot = state
+                                .session
+                                .lock()
+                                .map_err(|_| "会话锁已损坏".to_string())?;
+                            let current_version =
+                                state.credentials_version.load(Ordering::SeqCst);
+                            let result = apply_refresh_writeback(
+                                &mut slot,
+                                current_version,
+                                &snapshot,
+                                &new_creds,
+                            );
+                            if matches!(result, RefreshApplyOutcome::Written) {
+                                state.credentials_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            result
+                        };
+                        match apply_outcome {
+                            RefreshApplyOutcome::Written => {
+                                if let Ok(mut times) = state.login_guard.lock() {
+                                    times.clear();
+                                }
+                                RefreshOutcome::RetryWith(new_creds)
+                            }
+                            RefreshApplyOutcome::ReuseCurrent(current) => {
+                                RefreshOutcome::RetryWith(current)
+                            }
+                            RefreshApplyOutcome::Discarded => RefreshOutcome::AuthExpired(
+                                "AUTH_EXPIRED: 登录状态已失效，请重新登录".to_string(),
+                            ),
+                        }
+                    }
+                    Err(err) => RefreshOutcome::AuthExpired(format!(
+                        "AUTH_EXPIRED: 小米 serviceToken 失效且 passToken 续期失败（{}）",
+                        err.chars().take(120).collect::<String>()
+                    )),
+                }
+            }
+        }
+    };
+
+    match outcome {
+        RefreshOutcome::RetryWith(credentials) => {
+            do_mina_request(&state.http, &credentials, path, form)
+                .await
+                .map_err(MinaFailure::into_string)
+        }
+        RefreshOutcome::AuthExpired(message) => Err(message),
+    }
+}
+
 pub async fn mina_request(
     state: &AppState,
     path: &str,
@@ -136,36 +319,8 @@ pub async fn mina_request(
             if credentials.pass_token.trim().is_empty() {
                 return Err(failure.into_string());
             }
-            // serviceToken 失效：用已保存的 passToken 自动续期一次后重试。
-            let refreshed = exchange_pass_token(
-                &state.http,
-                &credentials.user_id,
-                &credentials.pass_token,
-                &credentials.device_id,
-                &credentials.c_user_id,
-                Default::default(),
-            )
-            .await;
-            match refreshed {
-                Ok((new_creds, _)) => {
-                    if let Ok(mut slot) = state.session.lock() {
-                        *slot = Some(new_creds.clone());
-                    }
-                    state
-                        .credentials_version
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Ok(mut times) = state.login_guard.lock() {
-                        times.clear();
-                    }
-                    do_mina_request(&state.http, &new_creds, path, form.as_deref())
-                        .await
-                        .map_err(MinaFailure::into_string)
-                }
-                Err(err) => Err(format!(
-                    "AUTH_EXPIRED: 小米 serviceToken 失效且 passToken 续期失败（{}）",
-                    err.chars().take(120).collect::<String>()
-                )),
-            }
+            // serviceToken 失效：用已保存的 passToken 自动续期一次后重试（single-flight）。
+            refresh_session_and_retry(state, &credentials, path, form.as_deref()).await
         }
         Err(failure) => Err(failure.into_string()),
     }
@@ -418,6 +573,104 @@ mod tests {
             &json!({ "code": 0, "data": "{\"code\":5}" })
         ));
         assert!(device_result_ok(&json!({ "code": 0, "data": {} })));
+    }
+
+    fn test_credentials(user_id: &str, service_token: &str) -> XiaomiCredentials {
+        XiaomiCredentials {
+            user_id: user_id.to_string(),
+            service_token: service_token.to_string(),
+            ssecurity: String::new(),
+            pass_token: "PASS_TOKEN".to_string(),
+            c_user_id: String::new(),
+            device_id: "device".to_string(),
+            obtained_at_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn refresh_gate_logs_out_when_session_cleared() {
+        let old = test_credentials("u1", "tok-old");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        // 用户登出：session 清空且版本号已推进，拿锁后必须直接放弃续期。
+        let gate = decide_refresh_gate(None, 8, &snapshot);
+        assert!(matches!(gate, RefreshGate::LoggedOut));
+    }
+
+    #[test]
+    fn refresh_gate_reuses_current_when_version_changed() {
+        let old = test_credentials("u1", "tok-old");
+        let refreshed = test_credentials("u1", "tok-new");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        // 版本已推进且会话已换成新凭据：说明并发请求已完成续期，不再重复换票。
+        match decide_refresh_gate(Some(&refreshed), 8, &snapshot) {
+            RefreshGate::ReuseCurrent(creds) => assert_eq!(creds.service_token, "tok-new"),
+            other => panic!("应复用当前凭据，实际: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_gate_reuses_current_when_service_token_changed() {
+        let old = test_credentials("u1", "tok-old");
+        let refreshed = test_credentials("u1", "tok-new");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        // 即使版本号未来得及推进，只要当前 serviceToken 与发起请求时不同也直接复用。
+        match decide_refresh_gate(Some(&refreshed), 7, &snapshot) {
+            RefreshGate::ReuseCurrent(creds) => assert_eq!(creds.service_token, "tok-new"),
+            other => panic!("应复用当前凭据，实际: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_gate_performs_refresh_when_session_unchanged() {
+        let old = test_credentials("u1", "tok-old");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        let gate = decide_refresh_gate(Some(&old), 7, &snapshot);
+        assert!(matches!(gate, RefreshGate::PerformRefresh));
+    }
+
+    #[test]
+    fn refresh_writeback_discards_after_logout_and_keeps_session_empty() {
+        let old = test_credentials("u1", "tok-old");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        let refreshed = test_credentials("u1", "tok-new");
+        let mut slot: Option<XiaomiCredentials> = None;
+        // 续期在途时用户登出：版本推进且 session 已清空，写回必须被拒绝。
+        let outcome = apply_refresh_writeback(&mut slot, 8, &snapshot, &refreshed);
+        assert!(matches!(outcome, RefreshApplyOutcome::Discarded));
+        assert!(slot.is_none(), "登出后续期不得把旧账号重新写回 session");
+    }
+
+    #[test]
+    fn refresh_writeback_does_not_overwrite_newer_session() {
+        let old = test_credentials("u1", "tok-old");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        let refreshed = test_credentials("u1", "tok-new");
+        let newer = test_credentials("u2", "tok-other");
+        let mut slot = Some(newer.clone());
+        // 续期在途时用户重新登录了其他账号：丢弃续期结果，保留新会话。
+        let outcome = apply_refresh_writeback(&mut slot, 8, &snapshot, &refreshed);
+        match outcome {
+            RefreshApplyOutcome::ReuseCurrent(creds) => {
+                assert_eq!(creds.user_id, "u2");
+                assert_eq!(creds.service_token, "tok-other");
+            }
+            other => panic!("应复用新会话，实际: {other:?}"),
+        }
+        let current = slot.expect("session 不应被清空");
+        assert_eq!(current.user_id, "u2");
+        assert_eq!(current.service_token, "tok-other");
+    }
+
+    #[test]
+    fn refresh_writeback_writes_when_session_unchanged() {
+        let old = test_credentials("u1", "tok-old");
+        let snapshot = RefreshSnapshot::capture(7, &old);
+        let refreshed = test_credentials("u1", "tok-new");
+        let mut slot = Some(old);
+        let outcome = apply_refresh_writeback(&mut slot, 7, &snapshot, &refreshed);
+        assert!(matches!(outcome, RefreshApplyOutcome::Written));
+        let current = slot.expect("session 应保留");
+        assert_eq!(current.service_token, "tok-new");
     }
 }
 

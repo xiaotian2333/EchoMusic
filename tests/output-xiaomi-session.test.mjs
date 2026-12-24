@@ -16,6 +16,7 @@ await build({
     contents: `
       export { OutputHost } from ${JSON.stringify(join(root, 'src/main/outputs/outputHost.ts'))};
       export { MediaServer } from ${JSON.stringify(join(root, 'src/main/mediaTransport/mediaServer.ts'))};
+      export { detectRemoteLoopRestart } from ${JSON.stringify(join(root, 'src/main/outputs/sessionLogic.ts'))};
     `,
     resolveDir: root,
     sourcefile: 'output-xiaomi-entry.ts',
@@ -27,7 +28,9 @@ await build({
   outfile,
   external: ['electron'],
 });
-const { OutputHost, MediaServer } = await import(pathToFileURL(outfile).href);
+const { OutputHost, MediaServer, detectRemoteLoopRestart } = await import(
+  pathToFileURL(outfile).href
+);
 
 const data = Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 251));
 let origin = '';
@@ -81,6 +84,7 @@ const DEVICES = [
 ];
 
 async function harness(t, options = {}) {
+  let deliveryMode = options.deliveryMode ?? 'auto';
   const player = [];
   const outputEvents = [];
   const local = {
@@ -180,6 +184,7 @@ async function harness(t, options = {}) {
     }),
     media,
     allowLoopbackRelay: true,
+    xiaomiDeliveryMode: () => deliveryMode,
     schedule: options.schedule ?? (() => ({ cancel() {} })),
     emitPlayer: (event, ...args) => player.push([event, ...args]),
     emitOutput: (event) => outputEvents.push(event),
@@ -201,7 +206,23 @@ async function harness(t, options = {}) {
     advance: (ms) => {
       clock += ms;
     },
+    setDeliveryMode: (mode) => {
+      deliveryMode = mode;
+    },
   };
+}
+
+function httpGet(url) {
+  return new Promise((resolve, reject) => {
+    http.get(url, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () =>
+        resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }),
+      );
+      res.on('error', reject);
+    });
+  });
 }
 
 test('小米音箱作为第三类投放目标进入 targets，未登录时清空云端设备', async (t) => {
@@ -452,4 +473,129 @@ test('小米播放期间 270ms 本地插值定时器平滑推进 time-update，�
   // 切回本机后位置定时器被取消回收。
   await box.host.activateLocal('user');
   assert.equal(positionTimers[0].cancelled, true, '离开小米会话应取消位置定时器');
+});
+
+test('空载连接小米后点播公网直链立即 publish seek=none，切中转模式后恢复 by-time 并同步诊断文案', async (t) => {
+  const box = await harness(t, { deliveryMode: 'auto' });
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  assert.equal(box.xiaomi.playUrlCalls.length, 0, '空载连接不应推流');
+
+  box.outputEvents.length = 0;
+  const loadedDirect = await box.host.load('https://cdn.example.com/public-a.mp3');
+  assert.ok(loadedDirect);
+  assert.equal(box.host.snapshot().capabilities.seek, 'none');
+  assert.equal(box.host.snapshot().capabilities.relayed, false);
+  const directEvents = box.outputEvents.filter((e) => e.type === 'session-changed');
+  assert.ok(directEvents.length >= 1, 'loadBody 成功后必须 publish session-changed');
+  assert.equal(directEvents.at(-1).payload.snapshot.capabilities.seek, 'none');
+  assert.match(box.host.diagnostics, /公网直链/);
+
+  // 改投递方式为局域网中转后再切歌：seek 能力立即恢复 by-time，无需等 2s 轮询。
+  box.setDeliveryMode('relay');
+  const loadedRelay = await box.host.load('https://cdn.example.com/public-b.mp3');
+  assert.ok(loadedRelay);
+  assert.equal(box.host.snapshot().capabilities.seek, 'by-time');
+  const relayEvents = box.outputEvents.filter((e) => e.type === 'session-changed');
+  assert.equal(relayEvents.at(-1).payload.snapshot.capabilities.seek, 'by-time');
+  assert.match(box.host.diagnostics, /局域网中转/);
+});
+
+test('小米直链交接携带 120s 起点后切中转文件从 0 起播；暂停态连接推流后立即暂停待命', async (t) => {
+  // 1) 直链交接 startPosition=120 后切中转文件：不得残留 120s 起点。
+  const box = await harness(t, {
+    localPlaying: true,
+    localPath: 'https://cdn.example.com/handoff.mp3',
+    localTimePos: 120,
+    deliveryMode: 'auto',
+  });
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  assert.equal(box.xiaomi.playUrlCalls.at(-1).url, 'https://cdn.example.com/handoff.mp3');
+  assert.equal(box.host.snapshot().capabilities.seek, 'none');
+
+  box.setDeliveryMode('relay');
+  box.host.setTrackMeta({ durationMs: 180_000, mime: 'audio/mpeg' });
+  assert.ok(await box.host.load(`${origin}/next-local.mp3`));
+  const relayUrl = box.xiaomi.playUrlCalls.at(-1).url;
+  assert.ok(relayUrl.startsWith('http://127.0.0.1:'), '中转模式下发局域网代理 URL');
+  const fetched = await httpGet(relayUrl);
+  assert.equal(fetched.status, 200);
+  assert.deepEqual(
+    fetched.body.subarray(0, 32),
+    data.subarray(0, 32),
+    '中转新歌首字节必须对应源文件第 0 字节（起始位置未被上一首直链残留污染）',
+  );
+  assert.ok(box.host.position < 2);
+
+  // 2) 本机暂停态连接：推流后立刻 pause，即使轮询时音箱短暂仍报 status=1 也不把 UI 翻回播放。
+  const pausedBox = await harness(t, {
+    localPlaying: false,
+    localPath: `${origin}/paused-handoff.mp3`,
+    localTimePos: 0,
+  });
+  await pausedBox.host.refresh();
+  assert.deepEqual(await pausedBox.host.connect('mi-spk-2'), { ok: true });
+  assert.equal(pausedBox.xiaomi.playUrlCalls.length, 1);
+  assert.ok(pausedBox.xiaomi.pauseCalls >= 1, '暂停交接推流后必须立即下发 pause');
+  assert.equal(pausedBox.host.playing, false);
+  assert.equal(pausedBox.host.snapshot().state, 'paused');
+
+  // 模拟音箱云端滞后一轮仍报播放中，随后报已暂停（status=2）。
+  pausedBox.xiaomi.status = { ...pausedBox.xiaomi.status, status: 1 };
+  await pausedBox.host.pollOnce();
+  assert.equal(pausedBox.host.playing, false, '轮询不得把已暂停待命的 UI 翻成播放中');
+  assert.equal(pausedBox.host.snapshot().state, 'paused');
+  pausedBox.xiaomi.status = { ...pausedBox.xiaomi.status, status: 2 };
+  await pausedBox.host.pollOnce();
+  assert.equal(pausedBox.host.snapshot().state, 'paused');
+});
+
+test('非白名单小米机型允许本地 FLAC 交接，白名单 L05B 跳过 FLAC 且所有机型跳过 OGG', async (t) => {
+  const flacBox = await harness(t, {
+    localPlaying: true,
+    localPath: `${origin}/local-source.flac`,
+    localTimePos: 10,
+  });
+  await flacBox.host.refresh();
+  assert.deepEqual(await flacBox.host.connect('mi-spk-2'), { ok: true });
+  assert.equal(flacBox.xiaomi.playUrlCalls.length, 1, '非白名单机型支持 FLAC 本地中转交接');
+
+  const l05Box = await harness(t, {
+    localPlaying: true,
+    localPath: `${origin}/local-source.flac`,
+    localTimePos: 10,
+  });
+  await l05Box.host.refresh();
+  assert.deepEqual(await l05Box.host.connect('mi-spk-1'), { ok: true });
+  assert.equal(l05Box.xiaomi.playUrlCalls.length, 0, '白名单无 FLAC 机型仍跳过本地 FLAC 直推');
+});
+
+test('detectRemoteLoopRestart 兼容短音频（<10s）归零循环且不误伤正常进度推进', () => {
+  const baseCtx = {
+    durationSec: 6,
+    pendingCommand: 'none',
+    msSinceLoad: 20_000,
+    msSinceSeek: Number.POSITIVE_INFINITY,
+  };
+  assert.equal(
+    detectRemoteLoopRestart({ ...baseCtx, previousPositionSec: 5.5, positionSec: 0.2 }),
+    true,
+    '6 秒短音频播完回绕到 0.2s 应被识别为循环重启',
+  );
+  assert.equal(
+    detectRemoteLoopRestart({ ...baseCtx, previousPositionSec: 2.0, positionSec: 3.2 }),
+    false,
+    '正常进度前进不得误判为循环',
+  );
+  assert.equal(
+    detectRemoteLoopRestart({
+      ...baseCtx,
+      durationSec: 180,
+      previousPositionSec: 179,
+      positionSec: 0.5,
+    }),
+    true,
+    '长音频既有判定口径保持有效',
+  );
 });

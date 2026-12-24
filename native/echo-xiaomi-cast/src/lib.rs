@@ -35,6 +35,8 @@ pub(crate) struct AppState {
     pub http: reqwest::Client,
     pub session: Mutex<Option<XiaomiCredentials>>,
     pub credentials_version: AtomicU64,
+    /// 自动续期 single-flight 互斥锁：同一时刻只允许一个请求执行 passToken 换票。
+    pub refresh_lock: AsyncMutex<()>,
     /// 登录失败时间戳（ms），用于 5 次/5 分钟限速窗口，防小米风控。
     pub login_guard: Mutex<Vec<f64>>,
     pub qr_sessions: AsyncMutex<HashMap<String, qr::QrSession>>,
@@ -48,6 +50,7 @@ impl AppState {
             http: auth::build_http_client().map_err(Error::from_reason)?,
             session: Mutex::new(None),
             credentials_version: AtomicU64::new(0),
+            refresh_lock: AsyncMutex::new(()),
             login_guard: Mutex::new(Vec::new()),
             qr_sessions: AsyncMutex::new(HashMap::new()),
             music_api_failed: AsyncMutex::new(HashSet::new()),

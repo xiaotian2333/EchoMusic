@@ -13,6 +13,7 @@ import { useUserStore } from '@/stores/user';
 import { useToastStore } from '@/stores/toast';
 import { useSongQualityAccessStore, songQualityResourceKey } from '@/stores/songQualityAccess';
 import { getQualityAccessReason } from '@/utils/songQualityAccess';
+import { isXiaomiQualityAboveHigh, XIAOMI_UNSUPPORTED_QUALITY_TEXT } from '../../shared/xiaomiCast';
 import type { Song } from '@/models/song';
 import type { AudioEffectValue, AudioQualityValue, PlayMode } from '@/types';
 import { hasSongQuality, isViperAudioQuality, resolveEffectiveSongQuality } from '@/utils/song';
@@ -241,10 +242,9 @@ export function usePlayerControls() {
   const isAudioQualityHidden = (quality: AudioQualityValue) =>
     settingStore.viperQualityEnabled === false && isViperAudioQuality(quality);
   const isAudioQualityDeviceBlocked = (quality: AudioQualityValue): boolean =>
-    Boolean(player.xiaomiNoFlacLocked) &&
-    ['flac', 'high', 'viper_clear', 'viper_tape', 'viper_atmos'].includes(quality);
+    Boolean(player.xiaomiNoFlacLocked) && isXiaomiQualityAboveHigh(quality);
   const getAudioQualityAccessReason = (quality: AudioQualityValue) => {
-    if (isAudioQualityDeviceBlocked(quality)) return '当前设备不支持该音质';
+    if (isAudioQualityDeviceBlocked(quality)) return XIAOMI_UNSUPPORTED_QUALITY_TEXT;
     if (currentTrack.value && isAudioQualityHidden(quality)) return '蝰蛇音质未开启';
     if (!qualityAccessResource.value) return '';
     const entry = audioQualityAccessEntry.value;

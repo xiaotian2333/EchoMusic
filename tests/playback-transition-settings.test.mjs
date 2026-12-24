@@ -13,6 +13,7 @@ import {
 } from '../src/shared/domainAffinity.ts';
 import * as stateMachine from '../src/renderer/stores/player/stateMachine.ts';
 import * as embeddedMetadata from '../src/renderer/stores/player/embeddedMetadata.ts';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 import { loadMvAudio } from './helpers/mv-audio.mjs';
 
 const code = transformSync(
@@ -254,6 +255,7 @@ function setup({
     '../../../shared/playbackQueueDecision': decisions,
     '../../../shared/playbackQueueExecution': execution,
     '../../../shared/trackTransition': transitions,
+    '../../../shared/xiaomiCast': xiaomiShared,
     '@/utils/song': { isPlayableSong: playable },
     '@/utils/player': { normalizePlayerErrorPayload: (error) => error },
     '@/utils/historySource': {

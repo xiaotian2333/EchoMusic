@@ -117,6 +117,9 @@ export function parsePassTokenInput(input: {
   const userId = explicitUid || cookieUid;
 
   if (!passToken) return { ok: false, error: '未能从 Cookie 中解析出 passToken' };
+  if (/[\x00-\x1f\x7f]/.test(passToken)) {
+    return { ok: false, error: 'passToken 不能包含换行或控制字符，请检查后重试' };
+  }
   if (!userId)
     return { ok: false, error: '请同时填写小米 userId，或直接粘贴包含 userId 的 Cookie' };
   if (!/^\d+$/.test(userId)) return { ok: false, error: '小米 userId 格式不正确（应为数字）' };
@@ -168,6 +171,28 @@ export function isMp3AudioUrl(url: string): boolean {
     }
   })();
   return pathPart.toLowerCase().endsWith('.mp3');
+}
+
+/** 判断 URL 是否为 FLAC 文件（按路径扩展名，忽略 query 参数）。 */
+export function isFlacAudioUrl(url: string): boolean {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  const raw = url.trim();
+  const pathPart = (() => {
+    try {
+      return raw.includes('://') ? new URL(raw).pathname : raw.split(/[?#]/)[0];
+    } catch {
+      return raw.split(/[?#]/)[0];
+    }
+  })();
+  return pathPart.toLowerCase().endsWith('.flac');
+}
+
+/**
+ * 小米音箱可投放的音频容器：MP3 或 FLAC（排除概念版聚合接口常见的 OGG 与分轨 MKV）。
+ * 具体某台设备能否吃 FLAC 还需结合 isXiaomiNoFlacHardware 判断。
+ */
+export function isXiaomiCompatibleAudioUrl(url: string): boolean {
+  return isMp3AudioUrl(url) || isFlacAudioUrl(url);
 }
 
 /** 小米音箱 MP3 音质候选：优先贴合原偏好，FLAC/蝰蛇等映射到 320，兜底 128。 */

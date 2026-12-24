@@ -526,6 +526,7 @@ async function setupBackend(t, overrides = {}) {
     bus,
     now: fx.now,
     allowLoopbackRelay: true,
+    getDeliveryMode: overrides.getDeliveryMode,
   });
   t.after(async () => {
     await media.stop();
@@ -869,4 +870,329 @@ test('公网直链模式直接推原始公网 URL 给音箱（不经本机中转
 
   await assert.rejects(() => backend.seek(30), /公网直链/);
   assert.equal(playCalls.length, 1, '直链模式 seek 失败不得向音箱推送任何坏 URL');
+});
+
+test('passToken 解析拒绝携带换行或控制字符的输入', () => {
+  const crlf = shared.parsePassTokenInput({
+    userId: '12345',
+    passToken: 'token-abc\r\nX-Inject: 1',
+  });
+  assert.equal(crlf.ok, false);
+  assert.match(crlf.error, /控制字符/);
+  const nul = shared.parsePassTokenInput({ userId: '12345', passToken: 'token\u0000abc' });
+  assert.equal(nul.ok, false);
+});
+
+test('XiaomiRuntime 各控制接口在原生自动续期后均回写新凭据，hasPassToken 反映真实 passToken', async () => {
+  const { store } = makeMemoryStore(true);
+  const initial = {
+    userId: '12345',
+    serviceToken: 'svc-initial',
+    ssecurity: 'sec-1',
+    passToken: 'ptk-real',
+    cUserId: '',
+    deviceId: 'D-1',
+    obtainedAtMs: 1000,
+  };
+  assert.equal(store.saveCredentials(initial), true);
+
+  let currentCreds = { ...initial };
+  let version = 1;
+  let clearCount = 0;
+  const refreshOnce = () => {
+    version += 1;
+    currentCreds = { ...currentCreds, serviceToken: `svc-renewed-${version}` };
+  };
+  const native = {
+    setSessionCredentials(creds) {
+      currentCreds = { ...creds };
+    },
+    getSessionCredentials() {
+      return currentCreds;
+    },
+    credentialsVersion() {
+      return version;
+    },
+    async clearSession() {
+      clearCount += 1;
+      currentCreds = { ...currentCreds, serviceToken: '' };
+    },
+    async getPlayStatus() {
+      refreshOnce();
+      return { status: 1, volume: 30, positionSec: 12, durationSec: 180, positionReported: true };
+    },
+    async pause() {
+      refreshOnce();
+      return { ok: true, outcome: 'paused', positionSec: 12 };
+    },
+    async resume() {
+      refreshOnce();
+    },
+    async stop() {
+      refreshOnce();
+    },
+    async stopFast() {
+      refreshOnce();
+    },
+    async setVolume() {
+      refreshOnce();
+    },
+  };
+  const runtime = new XiaomiRuntime({ native, store });
+  assert.equal(runtime.authStatus().loggedIn, true);
+  assert.equal(runtime.authStatus().hasPassToken, true);
+
+  await runtime.getPlayStatus('dev-1');
+  assert.equal(store.loadCredentials().serviceToken, currentCreds.serviceToken);
+  await runtime.pause('dev-1');
+  assert.equal(store.loadCredentials().serviceToken, currentCreds.serviceToken);
+  await runtime.setVolume('dev-1', 40);
+  assert.equal(store.loadCredentials().serviceToken, currentCreds.serviceToken);
+  await runtime.resume('dev-1');
+  assert.equal(store.loadCredentials().serviceToken, currentCreds.serviceToken);
+  await runtime.stop('dev-1');
+  assert.equal(store.loadCredentials().serviceToken, currentCreds.serviceToken);
+  await runtime.stopFast('dev-1');
+  assert.equal(store.loadCredentials().serviceToken, currentCreds.serviceToken);
+
+  currentCreds = { ...currentCreds, passToken: '' };
+  assert.equal(
+    runtime.authStatus().hasPassToken,
+    false,
+    '原生凭据缺少 passToken 时 hasPassToken 应为 false',
+  );
+  assert.equal(clearCount, 0);
+});
+
+test('XiaomiRuntime 在 playUrl 返回对象携带 AUTH_EXPIRED 时登出清理存储且不复活凭据', async () => {
+  const { store } = makeMemoryStore(true);
+  const initial = {
+    userId: '12345',
+    serviceToken: 'svc-expired',
+    ssecurity: 'sec-1',
+    passToken: 'ptk-real',
+    cUserId: '',
+    deviceId: 'D-1',
+    obtainedAtMs: 1000,
+  };
+  assert.equal(store.saveCredentials(initial), true);
+
+  let currentCreds = { ...initial };
+  let version = 1;
+  let clearCount = 0;
+  let authChanges = 0;
+  const native = {
+    setSessionCredentials(creds) {
+      currentCreds = { ...creds };
+    },
+    getSessionCredentials() {
+      return currentCreds;
+    },
+    credentialsVersion() {
+      return version;
+    },
+    async clearSession() {
+      clearCount += 1;
+      currentCreds = { ...currentCreds, serviceToken: '' };
+    },
+    async playUrl() {
+      // 模拟返回失效前原生刚完成一次续期回写版本号：失效后 finally 不得把它重新落盘。
+      version += 1;
+      currentCreds = { ...currentCreds, serviceToken: 'svc-mid-flight' };
+      return { ok: false, method: 'url', error: 'AUTH_EXPIRED: serviceToken expired' };
+    },
+    async getPlayStatus() {
+      throw new Error('AUTH_EXPIRED: serviceToken expired');
+    },
+  };
+  const runtime = new XiaomiRuntime({
+    native,
+    store,
+    onAuthChanged: () => {
+      authChanges += 1;
+    },
+  });
+  assert.equal(runtime.authStatus().loggedIn, true);
+
+  await assert.rejects(
+    () => runtime.playUrl('dev-1', 'https://cdn.example.com/a.mp3'),
+    /小米登录态已失效/,
+  );
+  assert.equal(runtime.authStatus().loggedIn, false);
+  assert.equal(store.loadCredentials(), null, '鉴权失效后必须清除本地持久化凭据');
+  assert.equal(authChanges, 1);
+  assert.equal(clearCount, 1, '应尽力清理原生会话');
+
+  // 再次构造已登录态，验证抛异常路径同样清理本地持久化凭据。
+  runtime.loggedIn = true;
+  store.saveCredentials(initial);
+  await assert.rejects(() => runtime.getPlayStatus('dev-1'), /小米登录态已失效/);
+  assert.equal(runtime.authStatus().loggedIn, false);
+  assert.equal(store.loadCredentials(), null);
+});
+
+test('MediaServer 起始偏移越过源长度时返回 416 空响应而非非法 Range', async (t) => {
+  const data = Buffer.from(Array.from({ length: 512 }, (_, i) => i % 251));
+  const seenRanges = [];
+  const upstream = http.createServer((req, res) => {
+    const range = req.headers.range;
+    seenRanges.push(String(range ?? '-'));
+    const match = /^bytes=(\d+)-(\d*)$/.exec(String(range ?? ''));
+    if (match) {
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(Number(match[2]), data.length - 1) : data.length - 1;
+      if (start > end || start >= data.length) {
+        res.writeHead(416);
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': end - start + 1,
+        'Content-Range': `bytes ${start}-${end}/${data.length}`,
+      });
+      res.end(data.subarray(start, end + 1));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': data.length });
+    res.end(data);
+  });
+  const origin = await listen(upstream);
+  const media = new MediaServer({ bindHost: '127.0.0.1', log: () => {} });
+  await media.start(0);
+  t.after(async () => {
+    await media.stop();
+    await closeServer(upstream);
+  });
+
+  for (const startOffset of [512, 999]) {
+    const resource = media.registerResource(
+      {
+        source: { kind: 'http', url: `${origin}/song.mp3` },
+        mime: 'audio/mpeg',
+        length: data.length,
+        startOffset,
+      },
+      'oob-session',
+    );
+    assert.ok(resource);
+    for (const headers of [{}, { Range: 'bytes=0-' }]) {
+      const res = await request(resource.url, { headers });
+      assert.equal(res.status, 416);
+      assert.equal(res.body.length, 0);
+      assert.equal(res.headers['content-length'], '0');
+    }
+    const head = await request(resource.url, { method: 'HEAD' });
+    assert.equal(head.status, 416);
+  }
+  assert.equal(seenRanges.includes('-'), false, '越界偏移不应再向源站拉取流');
+});
+
+test('XiaomiBackend 直链消费起始位置不残留到下一首中转；直链与中转 switchSource 均单次推流不抛错', async (t) => {
+  let deliveryMode = 'auto';
+  const { backend, playCalls, data, advance, sourceUrl } = await setupBackend(t, {
+    getDeliveryMode: () => deliveryMode,
+  });
+  await backend.setTrackMeta({ durationMs: 180_000 });
+
+  // 公网直链交接：起始位置在入口被消费，直链本身从流头起播。
+  backend.prepareStartPosition(120);
+  const publicA = 'https://cdn.example.com/direct-a.mp3';
+  await backend.load(publicA);
+  assert.equal(backend.deliveryKind, 'direct');
+  assert.equal(playCalls.at(-1).url, publicA);
+
+  // 切回局域网中转播放另一首：不得继承上一首残留的 120s 起点。
+  deliveryMode = 'relay';
+  await backend.load(sourceUrl);
+  assert.equal(backend.deliveryKind, 'relay');
+  assert.ok(
+    backend.currentPositionSec() < 2,
+    `中转新歌应从 0 起播，实际 ${backend.currentPositionSec()}`,
+  );
+  const proxyFetch = await request(playCalls.at(-1).url);
+  assert.equal(proxyFetch.status, 200);
+  assert.deepEqual(proxyFetch.body.subarray(0, 32), data.subarray(0, 32));
+
+  // 中转播放中途 switchSource：直接按当前位置单次推偏移流，不先 0 起播再 seek 重推。
+  advance(30_000);
+  const beforeRelaySwitch = playCalls.length;
+  const relaySwitch = await backend.switchSource(`${new URL(sourceUrl).origin}/relay-c.mp3`);
+  assert.ok(relaySwitch);
+  assert.equal(playCalls.length - beforeRelaySwitch, 1, '中转 switchSource 只推一次流');
+  assert.ok(
+    Math.abs(backend.streamOffsetSec - 30) < 2,
+    `中转偏移应接近 30s，实际 ${backend.streamOffsetSec}`,
+  );
+
+  // 公网直链播放中途 switchSource：跳过 seek，不应抛错也不重推额外 URL。
+  deliveryMode = 'direct';
+  advance(45_000);
+  const beforeDirectSwitch = playCalls.length;
+  const directSwitch = await backend.switchSource('https://cdn.example.com/direct-d.mp3');
+  assert.ok(directSwitch);
+  assert.equal(backend.seekCapability, 'none');
+  assert.equal(
+    playCalls.length - beforeDirectSwitch,
+    1,
+    '直链 switchSource 只推一次原始 URL，不做二次 seek',
+  );
+  assert.equal(playCalls.at(-1).url, 'https://cdn.example.com/direct-d.mp3');
+});
+
+test('XiaomiBackend 外部停止保留当前进度基线；在途指令期间墙钟曲末不误触发 EOF', async (t) => {
+  const first = await setupBackend(t);
+  await first.backend.setTrackMeta({ durationMs: 180_000 });
+  await first.backend.load(first.sourceUrl);
+  // 先确认音箱已正常起播以清除 confirmPending，再进入外部停止流程。
+  first.backend.observeStatus({
+    status: 1,
+    positionSec: 0.5,
+    durationSec: 180,
+    positionReported: true,
+  });
+  first.advance(20_000);
+
+  // 连续 2 次上报 status=0 且远离曲尾 -> 外部停止，基线应更新为当前位置而非保留 0。
+  first.backend.observeStatus({
+    status: 0,
+    positionSec: 20,
+    durationSec: 180,
+    positionReported: true,
+  });
+  first.advance(1_000);
+  first.backend.observeStatus({
+    status: 0,
+    positionSec: 21,
+    durationSec: 180,
+    positionReported: true,
+  });
+  assert.equal(first.ended.length, 0);
+  assert.ok(
+    first.backend.currentPositionSec() > 18,
+    `外部停止后进度基线应保留在当前位置，实际 ${first.backend.currentPositionSec()}`,
+  );
+
+  // 在途 seek/play 指令（pendingCommand !== 'none'）时即使墙钟越过曲末也不触发 EOF。
+  const second = await setupBackend(t);
+  await second.backend.setTrackMeta({ durationMs: 10_000 });
+  await second.backend.load(second.sourceUrl);
+  second.advance(20_000);
+  second.backend.pendingCommand = 'seek';
+  second.backend.observeStatus({
+    status: 1,
+    positionSec: 0,
+    durationSec: 10,
+    positionReported: false,
+  });
+  assert.equal(second.ended.length, 0, '指令在途期间不得触发墙钟曲末 EOF');
+
+  second.backend.pendingCommand = 'none';
+  second.backend.observeStatus({
+    status: 1,
+    positionSec: 0,
+    durationSec: 10,
+    positionReported: false,
+  });
+  assert.equal(second.ended.length, 1, '指令完成后墙钟越过曲末正常触发 EOF');
 });

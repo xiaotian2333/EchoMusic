@@ -58,7 +58,8 @@ watch(
   (value) => {
     if (!value) return;
     auth.value = value;
-    if (value.loggedIn && qrState.value !== 'idle') {
+    const shouldStopQr = !value.available || value.loggedIn;
+    if (shouldStopQr && (qrState.value !== 'idle' || qrSessionId.value)) {
       stopQrLoop();
       qrImage.value = '';
       qrState.value = 'idle';
@@ -81,7 +82,7 @@ function stopQrLoop(): void {
 
 async function startQr(): Promise<void> {
   const bridge = api();
-  if (!bridge || disposed || auth.value?.loggedIn) return;
+  if (!bridge || disposed || !auth.value?.available || auth.value?.loggedIn) return;
   stopQrLoop();
   const epoch = ++qrEpoch;
   qrState.value = 'waiting';
@@ -185,7 +186,7 @@ onMounted(() => {
     if (!bridge) return;
     const initial = await bridge.xiaomiAuthStatus().catch(() => null);
     if (!disposed && initial && !output.xiaomiAuth) auth.value = initial;
-    if (!auth.value?.loggedIn) await startQr();
+    if (!disposed && auth.value?.available && !auth.value?.loggedIn) await startQr();
   })();
 });
 
@@ -199,32 +200,36 @@ defineExpose({ startQr, submitPassToken });
 
 <template>
   <div class="xiaomi-account" :class="{ 'is-settings': isSettings }">
-    <p v-if="!auth?.available" class="xiaomi-tip">{{ statusLine }}</p>
+    <template v-if="!auth?.available">
+      <p class="xiaomi-tip">{{ statusLine }}</p>
+    </template>
 
-    <div v-else-if="auth.loggedIn" class="xiaomi-signed-row">
-      <div class="xiaomi-signed-info">
-        <strong>已登录小米账号</strong>
-        <span>ID：{{ auth.userId || '-' }}</span>
+    <template v-else-if="auth.loggedIn">
+      <div class="xiaomi-signed-row">
+        <div class="xiaomi-signed-info">
+          <strong>已登录小米账号</strong>
+          <span>ID：{{ auth.userId || '-' }}</span>
+        </div>
+        <Button variant="secondary" size="xs" :disabled="authBusy" @click="logout">
+          {{ authBusy ? '处理中' : '退出登录' }}
+        </Button>
       </div>
-      <Button variant="secondary" size="xs" :disabled="authBusy" @click="logout">
-        {{ authBusy ? '处理中' : '退出登录' }}
-      </Button>
-    </div>
 
-    <div v-if="isSettings && auth?.loggedIn" class="xiaomi-more">
-      <button
-        type="button"
-        class="xiaomi-more-toggle"
-        :aria-expanded="showMore"
-        @click="showMore = !showMore"
-      >
-        <span>更多选项</span>
-        <Icon :icon="showMore ? iconChevronUp : iconChevronDown" width="12" height="12" />
-      </button>
-      <div v-if="showMore" class="xiaomi-dev-panel">
-        <XiaomiCastDevPrefs />
+      <div v-if="isSettings" class="xiaomi-more">
+        <button
+          type="button"
+          class="xiaomi-more-toggle"
+          :aria-expanded="showMore"
+          @click="showMore = !showMore"
+        >
+          <span>更多选项</span>
+          <Icon :icon="showMore ? iconChevronUp : iconChevronDown" width="12" height="12" />
+        </button>
+        <div v-if="showMore" class="xiaomi-dev-panel">
+          <XiaomiCastDevPrefs />
+        </div>
       </div>
-    </div>
+    </template>
 
     <template v-else>
       <div class="xiaomi-qr-block">
@@ -449,15 +454,6 @@ defineExpose({ startQr, submitPassToken });
 .xiaomi-dev-submit {
   display: flex;
   justify-content: flex-end;
-}
-
-.xiaomi-pref-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--color-text-secondary);
-  font-size: 11px;
 }
 
 .xiaomi-signed-row {

@@ -210,12 +210,21 @@ export class XiaomiRuntime implements XiaomiControlLike {
       loggedIn: this.native !== null && this.loggedIn,
       userId: this.userId,
       authMode: this.authMode,
-      hasPassToken: Boolean(this.userId) && this.loggedIn,
+      hasPassToken: this.checkHasPassToken(),
       obtainedAt: this.obtainedAt,
       lockRemainingSec: Math.max(localLock, nativeLock),
       persistentStorage: this.persistentStorage,
       lastError: this.lastErrorRef.value,
     };
+  }
+
+  private checkHasPassToken(): boolean {
+    if (!this.native || !this.loggedIn) return false;
+    try {
+      return Boolean(this.native.getSessionCredentials?.()?.passToken?.trim());
+    } catch {
+      return false;
+    }
   }
 
   private maskUserId(userId: string): string {
@@ -236,7 +245,8 @@ export class XiaomiRuntime implements XiaomiControlLike {
   }
 
   private syncCredentialsIfChanged(): void {
-    if (!this.native) return;
+    // 已登出/已判定失效后不得再把原生会话里的旧凭据写回存储。
+    if (!this.native || !this.loggedIn) return;
     try {
       const version = this.native.credentialsVersion();
       if (version === this.lastCredVersion) return;
@@ -421,22 +431,34 @@ export class XiaomiRuntime implements XiaomiControlLike {
     if (message.startsWith('AUTH_EXPIRED:')) {
       this.loggedIn = false;
       this.lastErrorRef.value = '小米登录态已失效，请重新扫码登录';
+      // 同步清除已落盘的加密凭据，避免重启应用后又恢复过期 token；原生会话尽力异步清理。
+      this.store.clearCredentials();
+      try {
+        void this.native?.clearSession?.().catch(() => undefined);
+      } catch {
+        // 原生会话清理失败不阻塞本地失效状态收敛。
+      }
       this.onAuthChanged?.();
       throw new Error(this.lastErrorRef.value);
     }
     throw error instanceof Error ? error : new Error(message);
   }
 
-  async listDevices(): Promise<XiaomiDeviceInfo[]> {
-    if (!this.native || !this.loggedIn) return [];
+  /** 统一控制调用包装：成功/失败都在 finally 回写原生自动续期产生的新凭据，并统一处理鉴权失效。 */
+  private async withControlCall<T>(call: () => Promise<T>): Promise<T> {
     try {
-      const devices = await this.native.listDevices();
-      this.syncCredentialsIfChanged();
-      return devices;
+      return await call();
     } catch (error) {
-      this.syncCredentialsIfChanged();
       return this.handleControlError(error);
+    } finally {
+      this.syncCredentialsIfChanged();
     }
+  }
+
+  async listDevices(): Promise<XiaomiDeviceInfo[]> {
+    const native = this.native;
+    if (!native || !this.loggedIn) return [];
+    return this.withControlCall(() => native.listDevices());
   }
 
   async playUrl(
@@ -444,77 +466,77 @@ export class XiaomiRuntime implements XiaomiControlLike {
     url: string,
     options?: { hardware?: string },
   ): Promise<{ ok: boolean; method?: string; error?: string }> {
-    if (!this.native) return { ok: false, method: '', error: '小米音箱模块未加载' };
+    const native = this.native;
+    if (!native) return { ok: false, method: '', error: '小米音箱模块未加载' };
     const prefs = this.store.getPrefs();
-    try {
-      const result = await this.native.playUrl(deviceId, url, {
+    return this.withControlCall(async () => {
+      const result = await native.playUrl(deviceId, url, {
         hardware: options?.hardware,
         lightUp: prefs.lightUp,
         forceUrlApi: prefs.forceUrlApi,
       });
-      this.syncCredentialsIfChanged();
+      // 原生 play_url 把失败放在返回对象的 error 字段而非 reject：同样要识别 AUTH_EXPIRED 并走失效登出。
+      if (
+        !result.ok &&
+        typeof result.error === 'string' &&
+        result.error.startsWith('AUTH_EXPIRED:')
+      ) {
+        return this.handleControlError(new Error(result.error));
+      }
       return result;
-    } catch (error) {
-      return this.handleControlError(error);
-    }
+    });
   }
 
   async pause(
     deviceId: string,
   ): Promise<{ ok: boolean; outcome: 'paused' | 'stopped'; positionSec?: number }> {
-    if (!this.native) return { ok: false, outcome: 'stopped' };
-    try {
-      const result = await this.native.pause(deviceId);
+    const native = this.native;
+    if (!native) return { ok: false, outcome: 'stopped' };
+    return this.withControlCall(async () => {
+      const result = await native.pause(deviceId);
       return {
         ok: result.ok,
         outcome: result.outcome === 'paused' ? 'paused' : 'stopped',
         positionSec: result.positionSec,
       };
-    } catch (error) {
-      return this.handleControlError(error);
-    }
+    });
   }
 
   async resume(deviceId: string): Promise<void> {
-    if (!this.native) throw new Error('小米音箱模块未加载');
-    try {
-      await this.native.resume(deviceId);
-    } catch (error) {
-      this.handleControlError(error);
-    }
+    const native = this.native;
+    if (!native) throw new Error('小米音箱模块未加载');
+    await this.withControlCall(() => native.resume(deviceId));
   }
 
   async stop(deviceId: string): Promise<void> {
-    if (!this.native) return;
-    try {
-      await this.native.stop(deviceId);
-    } catch (error) {
-      this.handleControlError(error);
-    }
+    const native = this.native;
+    if (!native) return;
+    await this.withControlCall(() => native.stop(deviceId));
   }
 
   async stopFast(deviceId: string): Promise<void> {
-    if (!this.native) return;
+    const native = this.native;
+    if (!native) return;
     try {
-      await this.native.stopFast(deviceId);
+      await native.stopFast(deviceId);
     } catch {
       // 曲末快速停止尽力而为。
+    } finally {
+      this.syncCredentialsIfChanged();
     }
   }
 
   async setVolume(deviceId: string, volume: number): Promise<void> {
-    if (!this.native) throw new Error('小米音箱模块未加载');
-    try {
-      await this.native.setVolume(deviceId, volume);
-    } catch (error) {
-      this.handleControlError(error);
-    }
+    const native = this.native;
+    if (!native) throw new Error('小米音箱模块未加载');
+    await this.withControlCall(() => native.setVolume(deviceId, volume));
   }
 
   async getPlayStatus(deviceId: string): Promise<XiaomiPlayStatusSample> {
-    if (!this.native) throw new Error('小米音箱模块未加载');
-    try {
-      const status = await this.native.getPlayStatus(deviceId);
+    const native = this.native;
+    if (!native) throw new Error('小米音箱模块未加载');
+    return this.withControlCall(async () => {
+      const status = await native.getPlayStatus(deviceId);
       return {
         status: status.status,
         volume: status.volume ?? null,
@@ -522,10 +544,7 @@ export class XiaomiRuntime implements XiaomiControlLike {
         durationSec: status.durationSec,
         positionReported: status.positionReported,
       };
-    } catch (error) {
-      this.syncCredentialsIfChanged();
-      return this.handleControlError(error);
-    }
+    });
   }
 }
 

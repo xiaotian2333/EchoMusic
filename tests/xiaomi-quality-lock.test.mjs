@@ -11,6 +11,7 @@ const compile = (path, dependencies = {}, extraGlobals = {}) => {
   const code = transformSync(readFileSync(new URL(path, import.meta.url), 'utf8'), {
     loader: 'ts',
     format: 'cjs',
+    supported: { 'dynamic-import': false },
   }).code;
   new Function('require', 'module', 'exports', ...Object.keys(extraGlobals), code)(
     (name) => {
@@ -130,6 +131,7 @@ test('usePlayerControls 对封锁档位禁用并给出「当前设备不支持�
       isViperAudioQuality: () => false,
       resolveEffectiveSongQuality: (_t, q) => q,
     },
+    '../../shared/xiaomiCast': xiaomiShared,
     '@/utils/share': {},
     '@/utils/format': { formatCompactBytes: () => '' },
     '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
@@ -179,6 +181,7 @@ test('resolver.getEffectiveAudioQuality 按输出上限封顶到 320，上限解
     'normalizeEffect',
     'clampPreferredAudioQuality',
     'resolveEffectiveSongQuality',
+    'isXiaomiQualityAboveHigh',
     'getOutputQualityCeiling',
     `${code}; return { getEffectiveAudioQuality };`,
   );
@@ -194,6 +197,7 @@ test('resolver.getEffectiveAudioQuality 按输出上限封顶到 320，上限解
     (v) => v,
     (v) => v,
     (_t, q) => q,
+    xiaomiShared.isXiaomiQualityAboveHigh,
     () => ceiling,
   );
   assert.equal(resolver.getEffectiveAudioQuality(), '320');
@@ -208,6 +212,7 @@ test('resolver.getEffectiveAudioQuality 按输出上限封顶到 320，上限解
     'normalizeEffect',
     'clampPreferredAudioQuality',
     'resolveEffectiveSongQuality',
+    'isXiaomiQualityAboveHigh',
     `${code}; return { getEffectiveAudioQuality };`,
   )(
     state,
@@ -216,8 +221,146 @@ test('resolver.getEffectiveAudioQuality 按输出上限封顶到 320，上限解
     (v) => v,
     (v) => v,
     (_t, q) => q,
+    xiaomiShared.isXiaomiQualityAboveHigh,
   );
   assert.equal(bare.getEffectiveAudioQuality(), 'flac');
+});
+
+test('output connect 预解析按封锁机型、音质偏好与单曲覆盖选择 FLAC 或 MP3 并回写已解析音质', async () => {
+  const makeFixture = (
+    target,
+    { defaultAudioQuality = 'flac', currentAudioQualityOverride = null, getSongMp3Url },
+  ) => {
+    const calls = { mp3: [], connect: [] };
+    const settings = reactive({ networkPlaybackEnabled: true, defaultAudioQuality });
+    const playerStore = reactive({
+      currentTrackSnapshot: {
+        hash: 'ABCDEF1234567890ABCDEF1234567890',
+        albumId: 'a1',
+        albumAudioId: '2002',
+        duration: 200,
+      },
+      currentAudioQualityOverride,
+      currentResolvedAudioQuality: null,
+    });
+    const api = {
+      connect: async (...args) => {
+        calls.connect.push(args);
+        return { ok: true };
+      },
+      getSession: async () => ({}),
+    };
+    const { useOutputStore } = compile(
+      '../src/renderer/stores/output.ts',
+      {
+        vue,
+        pinia: { defineStore: (_id, setup) => setup },
+        './setting': { useSettingStore: () => settings },
+        '../../shared/xiaomiCast': xiaomiShared,
+        './listenTogether': { useListenTogetherStore: () => ({ joined: false }) },
+        './player': { usePlayerStore: () => playerStore },
+        '@/api/music': {
+          getSongMp3Url: async (hash, quality, options) => {
+            calls.mp3.push({ hash, quality, options });
+            return getSongMp3Url(hash, quality, options);
+          },
+        },
+      },
+      { window: { electron: { output: api } } },
+    );
+    const scope = effectScope(true);
+    const store = scope.run(() => useOutputStore());
+    store.targets.value = [target];
+    return { store, calls, playerStore, cleanup: () => scope.stop() };
+  };
+
+  const flac = makeFixture(
+    { targetId: 'xiaomi:1', protocol: 'xiaomi', displayName: '卧室音箱', hardware: 'LX04' },
+    { getSongMp3Url: async () => ({ status: 1, url: ['https://cdn.example/a.flac'] }) },
+  );
+  try {
+    assert.deepEqual(await flac.store.connect('xiaomi:1'), { ok: true });
+    assert.deepEqual(
+      flac.calls.mp3.map((call) => call.quality),
+      ['flac'],
+    );
+    assert.equal(flac.calls.mp3[0].hash, flac.playerStore.currentTrackSnapshot.hash);
+    assert.deepEqual(flac.calls.connect[0], [
+      'xiaomi:1',
+      undefined,
+      { url: 'https://cdn.example/a.flac', mime: 'audio/flac', durationMs: 200000 },
+    ]);
+    assert.equal(flac.playerStore.currentResolvedAudioQuality, 'flac');
+  } finally {
+    flac.cleanup();
+  }
+
+  const override = makeFixture(
+    { targetId: 'xiaomi:1', protocol: 'xiaomi', displayName: '卧室音箱', modelName: 'LX04' },
+    {
+      currentAudioQualityOverride: '320',
+      getSongMp3Url: async (_hash, quality) => ({
+        status: 1,
+        url: [`https://cdn.example/a-${quality}.mp3`],
+      }),
+    },
+  );
+  try {
+    await override.store.connect('xiaomi:1');
+    assert.deepEqual(
+      override.calls.mp3.map((call) => call.quality),
+      ['320'],
+    );
+    assert.equal(override.calls.connect[0][2].url, 'https://cdn.example/a-320.mp3');
+    assert.equal(override.calls.connect[0][2].mime, 'audio/mpeg');
+    assert.equal(override.playerStore.currentResolvedAudioQuality, '320');
+  } finally {
+    override.cleanup();
+  }
+
+  const locked = makeFixture(
+    { targetId: 'xiaomi:1', protocol: 'xiaomi', displayName: '小爱音箱', hardware: 'L05B' },
+    {
+      getSongMp3Url: async (_hash, quality) => ({
+        status: 1,
+        url: [`https://cdn.example/a-${quality}.mp3`],
+      }),
+    },
+  );
+  try {
+    await locked.store.connect('xiaomi:1');
+    assert.deepEqual(
+      locked.calls.mp3.map((call) => call.quality),
+      ['320'],
+    );
+    assert.equal(locked.calls.connect[0][2].url, 'https://cdn.example/a-320.mp3');
+    assert.equal(locked.calls.connect[0][2].mime, 'audio/mpeg');
+    assert.equal(locked.playerStore.currentResolvedAudioQuality, '320');
+  } finally {
+    locked.cleanup();
+  }
+
+  const oggFallback = makeFixture(
+    { targetId: 'xiaomi:1', protocol: 'xiaomi', displayName: '小爱音箱', modelName: 'LX04' },
+    {
+      getSongMp3Url: async (_hash, quality) => ({
+        status: 1,
+        url: [quality === 'flac' ? 'https://cdn.example/a.ogg' : 'https://cdn.example/a-320.mp3'],
+      }),
+    },
+  );
+  try {
+    await oggFallback.store.connect('xiaomi:1');
+    assert.deepEqual(
+      oggFallback.calls.mp3.map((call) => call.quality),
+      ['flac', '320'],
+    );
+    assert.equal(oggFallback.calls.connect[0][2].url, 'https://cdn.example/a-320.mp3');
+    assert.equal(oggFallback.calls.connect[0][2].mime, 'audio/mpeg');
+    assert.equal(oggFallback.playerStore.currentResolvedAudioQuality, '320');
+  } finally {
+    oggFallback.cleanup();
+  }
 });
 
 test('audioManager 各音质设置入口在封顶期间阻止写入高于 320 的音质', async () => {
@@ -229,6 +372,7 @@ test('audioManager 各音质设置入口在封顶期间阻止写入高于 320 �
       normalizeQuality: (v) => v,
     },
     '../../../shared/playback': { DEFAULT_PLAYER_VOLUME: 80 },
+    '../../../shared/xiaomiCast': xiaomiShared,
     './stateMachine': { getPlaybackIsLoading: () => false },
   });
   let ceiling = '320';

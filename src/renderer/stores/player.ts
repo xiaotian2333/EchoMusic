@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, onScopeDispose, reactive, toRaw, toRefs, watch } from 'vue';
+import { computed, onScopeDispose, reactive, toRaw, toRefs, watch, watchEffect } from 'vue';
 import type { DomainAffinityContext } from '../../shared/domainAffinity';
 import { DISCOVER_QUEUE_ID, PERSONAL_FM_QUEUE_ID, usePlaylistStore } from './playlist';
 import { useLyricStore } from './lyric';
@@ -137,15 +137,11 @@ export const usePlayerStore = defineStore(
         ? '公网直链模式不支持进度跳转'
         : '当前投放设备不支持进度跳转';
     });
-    // 同步播放器 isSeekable 状态供其他依赖（AB 循环等）使用；滑块门禁以 seekDisabledReason 为准。
-    watch(
-      [seekDisabledReason, () => state.awaitingTrackLoad, () => state.currentTrackId],
-      () => {
-        if (seekDisabledReason.value) state.isSeekable = false;
-        else if (!state.isLiveStream) state.isSeekable = true;
-      },
-      { immediate: true },
-    );
+    // 统一推导 isSeekable：直播、投放源不支持 seek 或引擎上报源不可 seek 时均禁用；
+    // 避免 watcher 与引擎能力上报互相覆写；滑块门禁仍以 seekDisabledReason 为准。
+    watchEffect(() => {
+      state.isSeekable = !state.isLiveStream && !seekDisabledReason.value && state.sourceSeekable;
+    });
     watchPlaybackNoticeToasts(state, toastStore);
     // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
     setPluginFavoriteNoticeHandler((message, warning) => {
@@ -1998,7 +1994,7 @@ export const usePlayerStore = defineStore(
           const seekableFromPayload = () => payload?.capabilities?.seekable !== false;
           const applySourceCapabilities = () => {
             state.isLiveStream = liveFromPayload();
-            state.isSeekable = seekableFromPayload();
+            state.sourceSeekable = seekableFromPayload();
           };
           const isCurrentSourceEvent = () =>
             payloadSeq != null &&

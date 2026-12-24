@@ -21,10 +21,11 @@ import {
   type UpnpNativeLike,
 } from '../mediaTransport/dlnaAdapter';
 import { XiaomiBackend, type XiaomiControlLike } from '../mediaTransport/xiaomiAdapter';
-import type {
-  XiaomiAuthStatus,
-  XiaomiDeliveryMode,
-  XiaomiDeviceInfo,
+import {
+  isXiaomiNoFlacHardware,
+  type XiaomiAuthStatus,
+  type XiaomiDeliveryMode,
+  type XiaomiDeviceInfo,
 } from '../../shared/xiaomiCast';
 import { MediaServer } from '../mediaTransport/mediaServer';
 import {
@@ -471,6 +472,8 @@ export class OutputHost {
   private xiaomiPollInFlight = false;
   private lastXiaomiStatusCode = -2;
   private lastXiaomiStatusLogAt = 0;
+  private lastXiaomiPublishedSeek = '';
+  private lastXiaomiPublishedRelayed: boolean | undefined = undefined;
 
   constructor(private readonly deps: OutputHostDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -1302,12 +1305,13 @@ export class OutputHost {
     }
 
     let volume: number | null = null;
+    let volumeTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const status = await Promise.race([
         control.getPlayStatus(target.targetId),
         new Promise<null>((resolve) => {
-          const timer = setTimeout(() => resolve(null), 4_000);
-          timer.unref?.();
+          volumeTimer = setTimeout(() => resolve(null), 4_000);
+          volumeTimer.unref?.();
         }),
       ]);
       if (status && status.volume != null && Number.isFinite(status.volume)) {
@@ -1315,15 +1319,27 @@ export class OutputHost {
       }
     } catch {
       // 首次连接读不到音量时用本机音量兜底。
+    } finally {
+      if (volumeTimer) clearTimeout(volumeTimer);
     }
 
     await this.stopRemote(false);
     if (this.shuttingDown) return this.canceledConnection();
     const localState = this.deps.local.getState();
     let handoffUrl = String(initialMedia?.url ?? localState?.path ?? '').trim();
-    if (!initialMedia?.url && /\.(ogg|flac|mkv)(\?|$)/i.test(handoffUrl)) {
-      // 本机音源为音箱不支持的格式且 MP3 预解析未拿到：宁可暂不接交接，也不推给音箱反复播报失败。
-      this.log('warn', '小米音箱交接跳过非 MP3 本机音源，请重新播放歌曲以 MP3 投放');
+    const noFlacHardware = isXiaomiNoFlacHardware(target.hardware || target.model);
+    const unsupportedHandoffFormat = noFlacHardware
+      ? /\.(ogg|flac|mkv)(\?|$)/i.test(handoffUrl)
+      : /\.(ogg|mkv)(\?|$)/i.test(handoffUrl);
+    if (!initialMedia?.url && unsupportedHandoffFormat) {
+      // 本机音源为音箱不支持的容器且直链预解析未拿到：宁可暂不交接，也不推给音箱反复播报失败。
+      // 非白名单机型支持本地 FLAC 中转，因此只拦截所有小米机型都不支持的 OGG/MKV。
+      this.log(
+        'warn',
+        noFlacHardware
+          ? '小米音箱交接跳过非 MP3 本机音源，请重新播放歌曲以 MP3 投放'
+          : '小米音箱交接跳过 OGG/MKV 本机音源，请重新播放歌曲解析为 MP3/FLAC 后再投放',
+      );
       handoffUrl = '';
     }
     const handoffPosition =
@@ -1403,7 +1419,9 @@ export class OutputHost {
     }, 2000);
     // 云端状态轮询 2 秒一次不足以驱动 UI 自然进度：用本地插值定时器按音箱锚点/墙钟高频补发 time-update。
     this.positionTimer = this.schedule(() => this.tickXiaomiPosition(), 270);
-    this.diagnostics = '已连接小米音箱。音频经本机局域网中转发送，本机音效不会作用在投放音频上';
+    this.lastXiaomiPublishedSeek = '';
+    this.lastXiaomiPublishedRelayed = undefined;
+    this.diagnostics = this.xiaomiDeliveryDiagnosticsText();
 
     if (handoffUrl) {
       if (initialMedia?.mime || initialMedia?.durationMs) {
@@ -1431,15 +1449,20 @@ export class OutputHost {
           );
           if (!loaded || this.shuttingDown || generation !== this.commands.current) return null;
           if (this.shuttingDown || generation !== this.commands.current) return null;
-          if (handoffWasPlaying && !this.takenOver) await this.playBody(generation);
+          if (handoffWasPlaying && !this.takenOver) {
+            await this.playBody(generation);
+          } else if (!handoffWasPlaying && !this.takenOver) {
+            // 本机原本暂停：音箱收到 playUrl 会自动起播，立即下发暂停让曲目在音箱端待命而不出声。
+            await this.pauseBody(generation);
+          }
           return loaded;
         });
         if (this.shuttingDown) return this.canceledConnection();
         this.diagnostics = handoff
           ? handoffWasPlaying
-            ? '已连接并开始投放当前歌曲'
-            : '已连接，当前歌曲已发送到音箱'
-          : '已连接';
+            ? `已连接并开始投放当前歌曲（${this.xiaomiDeliveryLabel()}）`
+            : `已连接，当前歌曲已发送至音箱并保持暂停待命（${this.xiaomiDeliveryLabel()}）`
+          : this.xiaomiDeliveryDiagnosticsText();
       } catch (error) {
         if (this.shuttingDown) return this.canceledConnection();
         if (generation !== this.commands.current) return { ok: true };
@@ -1472,6 +1495,32 @@ export class OutputHost {
     this.publish();
     this.emitPlayer('state-change', this.statePayload());
     return { ok: true };
+  }
+
+  private xiaomiDeliveryLabel(): string {
+    if (this.backend instanceof XiaomiBackend) {
+      return this.backend.deliveryKind === 'direct' ? '公网直链' : '局域网中转';
+    }
+    const mode = this.deps.xiaomiDeliveryMode?.() ?? 'auto';
+    return mode === 'direct' ? '公网直链' : mode === 'relay' ? '局域网中转' : '自动投递';
+  }
+
+  private xiaomiDeliveryDiagnosticsText(): string {
+    const mode = this.deps.xiaomiDeliveryMode?.() ?? 'auto';
+    const kind = this.backend instanceof XiaomiBackend ? this.backend.deliveryKind : null;
+    let deliveryText: string;
+    if (kind === 'direct') {
+      deliveryText = '当前音源经公网直链发送（同局域网与异地均可直达，直链模式不支持进度拖动）';
+    } else if (kind === 'relay') {
+      deliveryText = '当前音源经本机局域网中转发送（需音箱与电脑在同一局域网）';
+    } else if (mode === 'direct') {
+      deliveryText = '当前设置为公网直链模式（音源将按公网直链发送）';
+    } else if (mode === 'relay') {
+      deliveryText = '当前设置为局域网中转模式（音源将经本机局域网中转发送）';
+    } else {
+      deliveryText = '公网音源优先公网直链发送，本地或受限音源经本机局域网中转发送';
+    }
+    return `已连接小米音箱。${deliveryText}，本机音效不会作用在投放音频上`;
   }
 
   private async connectAirplay(
@@ -2044,8 +2093,15 @@ export class OutputHost {
       if (wasPlaying !== this.playing) {
         this.emitPlayer('state-change', this.statePayload());
       }
-      // 进度变化走 time-update；只有播放态或音量变化才重建 snapshot/targets 推送给 UI。
-      if (wasPlaying !== this.playing || volumeBefore !== this.deviceVolume) {
+      // 进度变化走 time-update；播放态、音量或 seek/relayed 能力变化时才重建 snapshot/targets 推送给 UI。
+      const capabilitiesChanged =
+        this.backend.seekCapability !== this.lastXiaomiPublishedSeek ||
+        Boolean(this.activeToken) !== this.lastXiaomiPublishedRelayed;
+      if (
+        wasPlaying !== this.playing ||
+        volumeBefore !== this.deviceVolume ||
+        capabilitiesChanged
+      ) {
         this.publish();
       }
     } catch (error) {
@@ -2128,6 +2184,12 @@ export class OutputHost {
         : loaded.seq;
     this.playing = false;
     this.sourceStale = false;
+    if (this.mode === 'xiaomi') {
+      // loadAt 会改变投递方式（公网直链 vs 中转），同步刷新诊断文案并立即发布最新 seek/relayed 能力，
+      // 避免空载连接后点播公网歌曲、直链/本地互切或改 deliveryMode 后渲染层能力长期滞后。
+      this.diagnostics = this.xiaomiDeliveryDiagnosticsText();
+    }
+    this.publish();
     return loaded;
   }
 
@@ -2166,11 +2228,13 @@ export class OutputHost {
     if (this.link !== 'up' || !this.backend)
       throw new Error('设备已断开，已暂停。请重连或切回本机');
     if (this.takenOver) throw new Error('播放已被其他控制端接管');
+    const protocolLabel =
+      this.mode === 'xiaomi' ? '小米音箱' : this.mode === 'airplay' ? 'AirPlay' : 'DLNA';
     if (!this.originalUrl && this.trackSeq <= 0) {
       const message = '设备尚未加载音源，无法播放';
       this.log(
         'warn',
-        `DLNA 播放失败: target=${this.targetName || this.targetId || '-'}, ${message}`,
+        `${protocolLabel} 播放失败: target=${this.targetName || this.targetId || '-'}, ${message}`,
       );
       throw new Error(message);
     }
@@ -2179,7 +2243,7 @@ export class OutputHost {
     } catch (error) {
       this.log(
         'warn',
-        `DLNA Play 失败: target=${this.targetName || this.targetId || '-'}, error=${error instanceof Error ? error.message : String(error)}`,
+        `${protocolLabel} Play 失败: target=${this.targetName || this.targetId || '-'}, error=${error instanceof Error ? error.message : String(error)}`,
       );
       throw error;
     }
@@ -2212,12 +2276,14 @@ export class OutputHost {
     if (this.shuttingDown || generation !== this.commands.current) return;
     if (this.link !== 'up' || !this.backend)
       throw new Error('设备已断开，已暂停。请重连或切回本机');
+    const protocolLabel =
+      this.mode === 'xiaomi' ? '小米音箱' : this.mode === 'airplay' ? 'AirPlay' : 'DLNA';
     try {
       await this.backend.seek(time);
     } catch (error) {
       this.log(
         'warn',
-        `DLNA Seek 失败: target=${this.targetName || this.targetId || '-'}, time=${time}, error=${error instanceof Error ? error.message : String(error)}`,
+        `${protocolLabel} Seek 失败: target=${this.targetName || this.targetId || '-'}, time=${time}, error=${error instanceof Error ? error.message : String(error)}`,
       );
       throw error;
     }
@@ -2514,6 +2580,10 @@ export class OutputHost {
 
   private publish(): void {
     if (this.shuttingDown) return;
+    if (this.mode === 'xiaomi' && this.backend instanceof XiaomiBackend) {
+      this.lastXiaomiPublishedSeek = this.backend.seekCapability;
+      this.lastXiaomiPublishedRelayed = Boolean(this.activeToken);
+    }
     this.emitOutput({
       type: 'session-changed',
       payload: {

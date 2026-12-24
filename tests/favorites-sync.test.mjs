@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 import * as pinia from 'pinia';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const compile = (path, dependencies = {}) => {
   const module = { exports: {} };
@@ -134,6 +135,7 @@ function setupResolver(store, state, albumAudioId = '900') {
     '@/utils/song': songUtils,
     '@/plugins/audioSource': {},
     '@/services/cloudAudioIndex': {},
+    '../../../shared/xiaomiCast': xiaomiShared,
     './utils': { summarizeSong: (song) => ({ id: song.id }) },
   });
   return createResolver(

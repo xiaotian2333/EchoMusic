@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const compile = (path, mocks = {}) => {
   const module = { exports: {} };
@@ -90,6 +91,7 @@ const setupResolver = (payload = rights, url = '', options = {}) => {
         transformPluginAudioSource: async (_context, source) => source,
       },
       '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
+      '../../../shared/xiaomiCast': xiaomiShared,
       './utils': utils,
     },
   );

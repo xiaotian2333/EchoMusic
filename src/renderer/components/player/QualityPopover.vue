@@ -8,6 +8,7 @@ import AudioWaveIcon from '@/components/ui/AudioWaveIcon.vue';
 import Button from '@/components/ui/Button.vue';
 import { iconCheckMark } from '@/icons';
 import { usePlayerControls } from '@/composables/usePlayerControls';
+import { isXiaomiQualityAboveHigh } from '../../../shared/xiaomiCast';
 
 const {
   player,
@@ -111,8 +112,7 @@ const selectedQuality = computed(() =>
 );
 
 const isDeviceQualityBlocked = (quality: Parameters<typeof isAudioQualityDisabled>[0]) =>
-  Boolean(player.xiaomiNoFlacLocked) &&
-  ['flac', 'high', 'viper_clear', 'viper_tape', 'viper_atmos'].includes(quality);
+  Boolean(player.xiaomiNoFlacLocked) && isXiaomiQualityAboveHigh(quality);
 
 const qualityDetail = (quality: Parameters<typeof getAudioQualityAccessReason>[0]) =>
   !isDeviceQualityBlocked(quality) &&

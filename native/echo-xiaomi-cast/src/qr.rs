@@ -31,14 +31,23 @@ pub fn prune_qr_sessions(map: &mut HashMap<String, QrSession>) {
     map.retain(|_, session| session.created_at.elapsed() < Duration::from_secs(15 * 60));
 }
 
-fn is_xiaomi_host(url: &Url) -> bool {
+/// 判断 URL 是否属于小米白名单域名（`xiaomi.com` / `mi.com` 及其子域）。
+/// 严格按域名边界匹配，拒绝 `evilxiaomi.com`、`xiaomi.com.evil.com`
+/// 以及包含用户名/密码的伪装 authority（如 `xiaomi.com@evil.com`）。
+pub(crate) fn is_xiaomi_host(url: &Url) -> bool {
     if url.scheme() != "https" && url.scheme() != "http" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
         return false;
     };
-    host == "xiaomi.com" || host.ends_with(".xiaomi.com")
+    fn host_matches_domain(host: &str, domain: &str) -> bool {
+        host == domain || host.ends_with(&format!(".{domain}"))
+    }
+    host_matches_domain(&host, "xiaomi.com") || host_matches_domain(&host, "mi.com")
 }
 
 fn is_redirect(status: StatusCode) -> bool {
@@ -146,15 +155,30 @@ async fn get_follow_xiaomi(
 
 fn valid_poll_url(raw: &str) -> Option<Url> {
     let url = Url::parse(raw).ok()?;
-    if url.scheme() != "https" && url.scheme() != "http" {
-        return None;
-    }
-    let host = url.host_str()?.to_ascii_lowercase();
-    if host == "xiaomi.com" || host.ends_with(".xiaomi.com") {
+    if is_xiaomi_host(&url) {
         Some(url)
     } else {
         None
     }
+}
+
+/// 解析 `longPolling/loginUrl` 响应，提取二维码图片、扫码登录 URL、长轮询地址与提示文案。
+/// 响应缺少 `loginUrl` 时返回空字符串，由主进程改用 `qrImageUrl` 回退；
+/// 绝不能回退成长轮询 API 地址 `lp`，否则扫码无法登录。
+fn parse_qr_start_response(d2: &Value) -> Result<(String, String, Url, String), String> {
+    if d2.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+        return Err(format!(
+            "获取二维码失败：{}",
+            value_as_string(d2.get("desc"))
+        ));
+    }
+    let qr = value_as_string(d2.get("qr"));
+    let login_url = value_as_string(d2.get("loginUrl"));
+    let lp = value_as_string(d2.get("lp"));
+    let poll_url =
+        valid_poll_url(&lp).ok_or_else(|| "二维码响应缺少有效的长轮询地址 lp".to_string())?;
+    let qr_tips = value_as_string(d2.get("qrTips"));
+    Ok((qr, login_url, poll_url, qr_tips))
 }
 
 pub async fn start_qr_login(state: &AppState) -> Result<XiaomiQrStart, String> {
@@ -208,17 +232,7 @@ pub async fn start_qr_login(state: &AppState) -> Result<XiaomiQrStart, String> {
     .map_err(|e| e.message)?;
     let slice2 = strip_mi_json(&body2)?;
     let d2: Value = serde_json::from_str(slice2).map_err(|e| format!("解析二维码响应失败: {e}"))?;
-    if d2.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
-        return Err(format!(
-            "获取二维码失败：{}",
-            value_as_string(d2.get("desc"))
-        ));
-    }
-    let qr = value_as_string(d2.get("qr"));
-    let login_url = value_as_string(d2.get("loginUrl"));
-    let lp = value_as_string(d2.get("lp"));
-    let poll_url =
-        valid_poll_url(&lp).ok_or_else(|| "二维码响应缺少有效的长轮询地址 lp".to_string())?;
+    let (qr_image_url, login_url, poll_url, qr_tips) = parse_qr_start_response(&d2)?;
 
     let session_id = random_hex(16);
     let mut sessions = state.qr_sessions.lock().await;
@@ -238,13 +252,9 @@ pub async fn start_qr_login(state: &AppState) -> Result<XiaomiQrStart, String> {
 
     Ok(XiaomiQrStart {
         session_id,
-        qr_image_url: qr,
-        login_url: if login_url.is_empty() {
-            poll_url.to_string()
-        } else {
-            login_url
-        },
-        qr_tips: value_as_string(d2.get("qrTips")),
+        qr_image_url,
+        login_url,
+        qr_tips,
     })
 }
 
@@ -489,6 +499,81 @@ async fn poll_qr_login_with_timeout(
                 message: err,
                 credentials: None,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn missing_login_url_returns_empty_string_and_keeps_qr_image() {
+        // 缺少 loginUrl 时不能回退成长轮询地址 lp，否则扫码无法登录。
+        let resp = json!({
+            "code": 0,
+            "qr": "https://account.xiaomi.com/qr/image?t=1",
+            "lp": "https://account.xiaomi.com/longPolling/loginUrl?t=1",
+            "qrTips": "使用小米账号扫码登录"
+        });
+        let (qr_image_url, login_url, poll_url, qr_tips) =
+            parse_qr_start_response(&resp).unwrap();
+        assert!(login_url.is_empty());
+        assert_eq!(qr_image_url, "https://account.xiaomi.com/qr/image?t=1");
+        assert_eq!(
+            poll_url.as_str(),
+            "https://account.xiaomi.com/longPolling/loginUrl?t=1"
+        );
+        assert_eq!(qr_tips, "使用小米账号扫码登录");
+    }
+
+    #[test]
+    fn present_login_url_is_preserved() {
+        let resp = json!({
+            "code": 0,
+            "qr": "https://account.xiaomi.com/qr/image?t=2",
+            "loginUrl": "https://account.xiaomi.com/longPolling/loginUrl?t=2",
+            "lp": "https://account.xiaomi.com/longPolling/loginUrl?t=3"
+        });
+        let (_, login_url, _, _) = parse_qr_start_response(&resp).unwrap();
+        assert_eq!(
+            login_url,
+            "https://account.xiaomi.com/longPolling/loginUrl?t=2"
+        );
+    }
+
+    #[test]
+    fn invalid_lp_is_rejected() {
+        let resp = json!({
+            "code": 0,
+            "qr": "https://account.xiaomi.com/qr/image?t=1",
+            "lp": "https://evil.com/longPolling"
+        });
+        assert!(parse_qr_start_response(&resp).is_err());
+    }
+
+    #[test]
+    fn xiaomi_host_strictly_matches_domain_boundary() {
+        let ok = [
+            "https://account.xiaomi.com/pass/serviceLogin",
+            "https://sts.mi.com/sts",
+            "https://api2.mina.mi.com/sts",
+            "http://account.xiaomi.com/longPolling",
+        ];
+        for raw in ok {
+            assert!(is_xiaomi_host(&Url::parse(raw).unwrap()), "应允许: {raw}");
+        }
+        let bad = [
+            "https://evil.com/redirect",
+            "https://evilxiaomi.com/pass/serviceLogin",
+            "https://xiaomi.com.evil.com/pass/serviceLogin",
+            "https://xiaomi.com@evil.com/",
+            "https://account.xiaomi.com@evil.com/",
+            "https://user:pass@account.xiaomi.com/",
+        ];
+        for raw in bad {
+            assert!(!is_xiaomi_host(&Url::parse(raw).unwrap()), "应拒绝: {raw}");
         }
     }
 }

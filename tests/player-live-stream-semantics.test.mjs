@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import { computed, nextTick, reactive, watchEffect } from 'vue';
 import * as audio from '../src/shared/audio.ts';
 
 const require = createRequire(import.meta.url);
@@ -404,11 +405,53 @@ test('非直播源 seek 正常下发引擎', async () => {
 test('beginNativeTrackLoad 重置直播标记，等待新 capabilities 落定', () => {
   const state = createPlayerState();
   state.isLiveStream = true;
+  state.sourceSeekable = false;
   state.nativeTrackSeq = 13;
   stateMachine.beginNativeTrackLoad(state);
   assert.equal(state.isLiveStream, false, '新源能力未知前不得沿用上一首的直播判定');
+  assert.equal(state.sourceSeekable, true, '新源能力未知前先按可 seek 回落');
+  assert.equal(state.isSeekable, true);
   assert.equal(state.awaitingTrackLoad, true);
   assert.equal(state.nativeTrackSeq, null);
+});
+
+test('非直播源上报 sourceSeekable=false 时 isSeekable 保持关闭，清除投放禁 seek 后不误恢复', async () => {
+  const source = readFileSync(new URL('../src/renderer/stores/player.ts', import.meta.url), 'utf8');
+  const start = source.indexOf('    const seekDisabledReason = computed');
+  const end = source.indexOf('    watchPlaybackNoticeToasts', start);
+  assert.ok(start > 0 && end > start, 'seek 门禁与 watchEffect 推导锚点存在');
+  const code = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  const state = reactive({
+    isLiveStream: false,
+    sourceSeekable: false,
+    isSeekable: true,
+  });
+  const outputStore = reactive({
+    snapshot: { protocol: 'xiaomi', capabilities: { seek: 'none' } },
+  });
+  const isRemoteOutput = computed(() => {
+    const protocol = outputStore.snapshot?.protocol;
+    return Boolean(protocol && protocol !== 'local');
+  });
+  const build = new Function(
+    'computed',
+    'watchEffect',
+    'state',
+    'outputStore',
+    'isRemoteOutput',
+    `${code}; return seekDisabledReason;`,
+  );
+  const reason = build(computed, watchEffect, state, outputStore, isRemoteOutput);
+  await nextTick();
+  assert.ok(reason.value, '小米公网直链模式应产生禁 seek 原因');
+  assert.equal(state.isSeekable, false);
+  outputStore.snapshot = { protocol: 'local', capabilities: { seek: 'by-time' } };
+  await nextTick();
+  assert.equal(reason.value, null, '切回本机后投放禁 seek 原因清除');
+  assert.equal(state.isSeekable, false, '源本身不可 seek 时清除投放原因后仍应保持 false');
+  state.sourceSeekable = true;
+  await nextTick();
+  assert.equal(state.isSeekable, true, '源恢复可 seek 且无其他门禁时重新允许 seek');
 });
 
 // ── store fileLoaded 处理器：gapless 分支必须消费能力上报 ──
@@ -437,9 +480,10 @@ test('fileLoaded 处理器只保留一个 gapless 激活调用且其分支消费
   const gaplessBranch = handler.slice(gaplessCall, gaplessReturn);
   assert.ok(
     handler.includes('state.isLiveStream = liveFromPayload();') &&
-      handler.includes('state.isSeekable = seekableFromPayload();') &&
+      handler.includes('state.sourceSeekable = seekableFromPayload();') &&
+      !handler.includes('state.isSeekable =') &&
       gaplessBranch.includes('if (isCurrentSourceEvent()) applySourceCapabilities();'),
-    'gapless 分支内必须紧跟能力采纳（gapless 提交不经过 bindNativeTrackLoad）',
+    'gapless 分支内必须紧跟能力采纳（gapless 提交不经过 bindNativeTrackLoad），且不直接覆写 isSeekable',
   );
 });
 

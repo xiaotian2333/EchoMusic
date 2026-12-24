@@ -183,6 +183,11 @@ export class XiaomiBackend {
     return this.currentCapabilities.seek;
   }
 
+  /** 当前实际投递方式：供宿主展示动态诊断文案（公网直链 vs 局域网中转）。 */
+  get deliveryKind(): 'direct' | 'relay' {
+    return this.currentDeliveryKind;
+  }
+
   private clearActiveProxyToken(): void {
     const previous = this.activeRelayToken;
     this.activeRelayToken = null;
@@ -248,6 +253,8 @@ export class XiaomiBackend {
         seek: choice.kind === 'direct' ? 'none' : 'by-time',
       };
 
+      // 在入口统一消费起始位置：公网直链无法按偏移起播，也不能让它残留到下一首中转曲目串扰。
+      const pendingStartPositionSec = this.consumeStartPosition();
       let deliveryUrl = '';
       let appliedOffsetSec = 0;
       if (choice.kind === 'direct') {
@@ -257,10 +264,7 @@ export class XiaomiBackend {
         this.deliveryUrl = deliveryUrl;
         this.streamOffsetSec = 0;
       } else {
-        const requestedOffsetSec = Math.max(
-          0,
-          offsetSec > 0 ? offsetSec : this.consumeStartPosition(),
-        );
+        const requestedOffsetSec = Math.max(0, offsetSec > 0 ? offsetSec : pendingStartPositionSec);
         deliveryUrl = await this.registerProxyUrl(requestedOffsetSec);
         appliedOffsetSec = this.streamOffsetSec;
       }
@@ -387,9 +391,19 @@ export class XiaomiBackend {
   ): Promise<[number, number, number] | null> {
     const position = this.currentPositionSec();
     const wasPlaying = this.intentPlaying;
+    // 局域网中转模式直接通过 load 单次推带偏移流，避免先 0 起播再 seek 重推两次；
+    // 直链模式不能 seek，prepare 的位置也会由 loadAt 入口消费而不残留。
+    if (position > 0.5) this.prepareStartPosition(position);
     const loaded = trackId == null ? await this.load(url) : await this.loadMkv(url);
     if (!loaded) return null;
-    if (position > 0) await this.seek(position);
+    if (
+      position > 0 &&
+      this.currentDeliveryKind === 'relay' &&
+      this.seekCapability !== 'none' &&
+      Math.abs(this.streamOffsetSec - position) > 1
+    ) {
+      await this.seek(position);
+    }
     if (wasPlaying && !this.intentPlaying) await this.play();
     return [position, loaded.duration, loaded.seq];
   }
@@ -713,6 +727,14 @@ export class XiaomiBackend {
           return;
         }
         this.lastClassification = next;
+        // 外部停止需同步当前进度基线，避免再次点播放时从旧锚点/0 位置跳起。
+        this.basePositionSec = pos;
+        this.lastKnownPositionSec = pos;
+        this.positionUpdatedAt = now;
+        this.speakerPos = pos;
+        this.speakerPosAt = 0;
+        this.speakerPosTrusted = false;
+        this.lastStreamPosSec = null;
         this.lastKnownState = 'STOPPED';
         this.intentPlaying = false;
         this.confirmPending = false;
@@ -738,7 +760,9 @@ export class XiaomiBackend {
     }
 
     // 6) 时钟/锚点推进到曲末：覆盖不报 STOPPED 或曲末报暂停(2)的固件。
+    // 切歌/seek 指令在途时不做墙钟曲末判定，避免旧时长与在途锚点残留误触发 EOF。
     if (
+      this.pendingCommand === 'none' &&
       this.durationSec != null &&
       this.durationSec > 0 &&
       this.currentPositionSec() >= this.durationSec - END_GRACE_SEC

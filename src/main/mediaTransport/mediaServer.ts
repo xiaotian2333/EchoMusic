@@ -637,6 +637,12 @@ export class MediaServer {
     const { length: sourceLength, mime } = await this.statResource(resource);
     if (res.destroyed) return;
     const length = sourceLength !== null ? Math.max(0, sourceLength - startOffset) : null;
+    if (sourceLength !== null && startOffset > 0 && startOffset >= sourceLength) {
+      // 起始偏移已越过源末尾（如时长估算误差或文件变短）：剩余长度为零，
+      // 直接返回 416 空响应，避免拼出 start > end 的非法 Range 或触发 fs ERR_OUT_OF_RANGE。
+      writeRangeError(res, length);
+      return;
+    }
     const parsed = parseRange(req.headers.range, length);
     if (parsed.unsatisfiable) {
       writeRangeError(res, length);

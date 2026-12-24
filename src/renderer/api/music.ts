@@ -171,13 +171,13 @@ export async function getSongUrl(
 }
 
 /**
- * 通过 `/song/url` 获取 MP3 播放地址。
- * 概念版聚合接口（/song/url/auth/merge）带 `need_ogg=1`，128/320 会返回 OGG；
- * 音箱等只支持 MP3/AAC 的投屏设备使用 `/song/url`（不带 need_ogg）获取 MP3 直链。
+ * 通过 `/song/url` 获取音频直链（128/320 为 MP3，flac 为 FLAC）。
+ * 概念版聚合接口（/song/url/auth/merge）固定带 `need_ogg=1`，会返回 OGG；
+ * 小米音箱等投屏设备使用 `/song/url`（不带 need_ogg）获取 MP3 或（非封锁机型）FLAC 直链，避免 OGG。
  */
 export async function getSongMp3Url(
   hash: string,
-  quality: '128' | '320' = '128',
+  quality: '128' | '320' | 'flac' = '128',
   options?: SongUrlOptions,
 ) {
   const origin = getCurrentRequestOrigin();
