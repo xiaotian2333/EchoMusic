@@ -19,19 +19,15 @@ const pin = ref('');
 const pinTarget = ref('');
 const emit = defineEmits<{ close: [] }>();
 
-const dlnaTargets = computed(() =>
-  output.visibleTargets.filter((target) => target.protocol === 'dlna'),
+// 合并全部远端投放设备（DLNA / AirPlay / 小米音箱）到同一列表，由设备行内的来源 tag 区分。
+const remoteTargets = computed(() =>
+  output.visibleTargets.filter((target) => target.protocol !== 'local'),
 );
 const airplayTargets = computed(() =>
   output.visibleTargets.filter((target) => target.protocol === 'airplay'),
 );
-const xiaomiTargets = computed(() =>
-  output.visibleTargets.filter((target) => target.protocol === 'xiaomi'),
-);
 const remoteActive = computed(() => output.snapshot && output.snapshot.protocol !== 'local');
-const remoteDeviceCount = computed(
-  () => dlnaTargets.value.length + airplayTargets.value.length + xiaomiTargets.value.length,
-);
+const remoteDeviceCount = computed(() => remoteTargets.value.length);
 const activeProtocolLabel = computed(() => {
   if (output.snapshot?.protocol === 'dlna') return 'DLNA 投放';
   if (output.snapshot?.protocol === 'xiaomi') return '小米音箱投放';
@@ -171,99 +167,45 @@ onUnmounted(() => {
     </div>
 
     <div class="cast-device-list" :class="{ disabled: !settingStore.networkPlaybackEnabled }">
-      <section>
-        <div class="cast-section-title">
-          <span>DLNA</span>
-          <small>{{ dlnaTargets.length }} 台</small>
-        </div>
-        <Scrollbar class="cast-device-scroll" :scrollbar-inset="3" :scrollbar-right-bleed="9">
-          <button
-            v-for="target in dlnaTargets"
-            :key="target.targetId"
-            type="button"
-            class="cast-device-row app-focus-ring-soft"
+      <div class="cast-section-title">
+        <span>可用设备</span>
+        <small>{{ remoteTargets.length }} 台</small>
+      </div>
+      <Scrollbar class="cast-device-scroll" :scrollbar-inset="3" :scrollbar-right-bleed="9">
+        <template v-for="target in remoteTargets" :key="target.targetId">
+          <div
+            v-if="pinTarget === target.targetId"
+            class="cast-device-row cast-device-row-expanded"
             :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
-            :disabled="
-              output.busy || !settingStore.networkPlaybackEnabled || !isTargetAvailable(target)
-            "
-            @click="choose(target)"
           >
-            <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
-          </button>
-          <p v-if="dlnaTargets.length === 0" class="cast-empty">
-            {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
-          </p>
-        </Scrollbar>
-      </section>
-
-      <section>
-        <div class="cast-section-title">
-          <span>AirPlay</span>
-          <small>{{ airplayTargets.length }} 台</small>
-        </div>
-        <Scrollbar class="cast-device-scroll" :scrollbar-inset="3" :scrollbar-right-bleed="9">
-          <template v-for="target in airplayTargets" :key="target.targetId">
-            <div
-              v-if="pinTarget === target.targetId"
-              class="cast-device-row cast-device-row-expanded"
-              :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
-            >
-              <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
-              <div class="cast-pin-form">
-                <Input
-                  size="small"
-                  v-model="pin"
-                  class="cast-pin-input"
-                  input-class="cast-pin-input-control"
-                  placeholder="输入密码/验证码"
-                  maxlength="32"
-                  @keydown.enter.prevent="submitPin"
-                />
-                <Button
-                  class="cast-pin-submit"
-                  variant="secondary"
-                  size="default"
-                  :disabled="output.busy"
-                  @click="submitPin"
-                >
-                  连接
-                </Button>
-              </div>
+            <CastDeviceInfo
+              :target="target"
+              :connecting="isConnectingTarget(target)"
+              show-source-tag
+            />
+            <div class="cast-pin-form">
+              <Input
+                size="small"
+                v-model="pin"
+                class="cast-pin-input"
+                input-class="cast-pin-input-control"
+                placeholder="输入密码/验证码"
+                maxlength="32"
+                @keydown.enter.prevent="submitPin"
+              />
+              <Button
+                class="cast-pin-submit"
+                variant="secondary"
+                size="default"
+                :disabled="output.busy"
+                @click="submitPin"
+              >
+                连接
+              </Button>
             </div>
-            <button
-              v-else
-              type="button"
-              class="cast-device-row app-focus-ring-soft"
-              :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
-              :disabled="
-                output.busy || !settingStore.networkPlaybackEnabled || !isTargetAvailable(target)
-              "
-              @click="choose(target)"
-            >
-              <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
-            </button>
-          </template>
-          <p v-if="airplayTargets.length === 0" class="cast-empty">
-            {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
-          </p>
-        </Scrollbar>
-      </section>
-
-      <section>
-        <div class="cast-section-title">
-          <span>小米音箱</span>
-          <small>{{ xiaomiTargets.length }} 台</small>
-        </div>
-        <XiaomiCastAccount variant="popover" />
-        <Scrollbar
-          v-if="output.xiaomiAuth?.loggedIn"
-          class="cast-device-scroll"
-          :scrollbar-inset="3"
-          :scrollbar-right-bleed="9"
-        >
+          </div>
           <button
-            v-for="target in xiaomiTargets"
-            :key="target.targetId"
+            v-else
             type="button"
             class="cast-device-row app-focus-ring-soft"
             :class="{ active: isActiveTarget(target), connecting: isConnectingTarget(target) }"
@@ -272,13 +214,21 @@ onUnmounted(() => {
             "
             @click="choose(target)"
           >
-            <CastDeviceInfo :target="target" :connecting="isConnectingTarget(target)" />
+            <CastDeviceInfo
+              :target="target"
+              :connecting="isConnectingTarget(target)"
+              show-source-tag
+            />
           </button>
-          <p v-if="xiaomiTargets.length === 0" class="cast-empty">
-            {{ output.searching ? '正在同步音箱' : '账号下暂无可用音箱' }}
-          </p>
-        </Scrollbar>
-      </section>
+        </template>
+        <p v-if="remoteTargets.length === 0" class="cast-empty">
+          {{ output.searching ? '正在搜索设备' : '没有找到设备' }}
+        </p>
+      </Scrollbar>
+    </div>
+
+    <div class="cast-xiaomi-account">
+      <XiaomiCastAccount variant="popover" />
     </div>
   </div>
 </template>
@@ -286,39 +236,56 @@ onUnmounted(() => {
 <style scoped>
 .cast-panel {
   width: 286px;
+
   max-width: min(100%, calc(100vw - 32px));
+
   display: flex;
+
   flex-direction: column;
+
   gap: 7px;
+
   color: var(--color-text-main);
 }
 
 .cast-panel-header {
   display: flex;
+
   align-items: center;
+
   justify-content: space-between;
+
   gap: 10px;
+
   padding: 2px 2px 4px;
 }
 
 .cast-panel-title {
   display: flex;
+
   min-width: 0;
+
   align-items: center;
+
   gap: 9px;
 }
 
 .cast-panel-actions {
   display: inline-flex;
+
   flex: 0 0 auto;
+
   align-items: center;
+
   gap: 5px;
 }
 
 .cast-panel-title strong,
 .cast-section-title span {
   display: block;
+
   font-size: 13px;
+
   font-weight: 800;
 }
 
@@ -327,7 +294,9 @@ onUnmounted(() => {
 .cast-empty,
 .cast-panel-status {
   color: var(--color-text-secondary);
+
   font-size: 11px;
+
   font-weight: 600;
 }
 
@@ -337,88 +306,134 @@ onUnmounted(() => {
 
 .cast-panel-title > div > span {
   display: block;
+
   max-width: 120px;
+
   overflow: hidden;
+
   text-overflow: ellipsis;
+
   white-space: nowrap;
 }
 
 .cast-panel-icon,
 .cast-panel-icon-button {
   --button-height: 24px;
+
   display: inline-flex;
+
   flex: 0 0 auto;
+
   align-items: center;
+
   justify-content: center;
 }
 
 .cast-panel-icon {
   width: 28px;
+
   height: 28px;
+
   border-radius: var(--radius-popover);
+
   background: color-mix(in srgb, var(--color-primary) 10%, transparent);
+
   color: var(--color-primary-text);
 }
 
 .cast-panel-status {
   display: flex;
+
   min-height: 30px;
+
   align-items: center;
+
   justify-content: space-between;
+
   gap: 8px;
+
   padding: 0 2px 0 8px;
+
   border-radius: var(--radius-popover);
+
   background: var(--control-muted-bg);
 }
 
 .cast-panel-status.warning {
   color: #ef4444;
+
   background: color-mix(in srgb, #ef4444 10%, transparent);
 }
 
 .cast-panel-status span {
   min-width: 0;
+
   overflow: hidden;
+
   text-overflow: ellipsis;
+
   white-space: nowrap;
 }
 
 .cast-panel-icon-button {
   border-radius: var(--radius-control);
+
   color: var(--icon-main);
 }
 
 .cast-panel-icon-button:hover:not(:disabled) {
   color: var(--color-primary-text);
+
   background: var(--control-hover-bg);
 }
 
 .cast-current {
   display: flex;
+
   align-items: center;
+
   justify-content: space-between;
+
   gap: 10px;
+
   padding: 6px 7px 6px 8px;
+
   border: 1px solid color-mix(in srgb, var(--color-primary) 24%, transparent);
+
   border-radius: var(--radius-control);
+
   background: color-mix(in srgb, var(--color-primary) 8%, transparent);
+
   font-size: 12px;
+
   font-weight: 700;
 }
 
 .cast-stop-button {
   --button-height: var(--control-height-compact);
+
   flex: 0 0 86px;
+
   width: 86px;
+
   display: inline-flex;
+
   align-items: center;
+
   justify-content: center;
+
   gap: 5px;
+
   border: 0;
+
   border-radius: var(--radius-control);
+
   font-size: 12px;
+
   font-weight: 800;
+
   white-space: nowrap;
+
   transition:
     background 0.16s ease,
     color 0.16s ease,
@@ -432,11 +447,13 @@ onUnmounted(() => {
 
 .cast-stop-button:disabled {
   cursor: not-allowed;
+
   opacity: 0.62;
 }
 
 .cast-device-list {
   display: grid;
+
   gap: 7px;
 }
 
@@ -446,42 +463,63 @@ onUnmounted(() => {
 
 .cast-device-list section {
   display: grid;
+
   gap: 5px;
+
   min-height: 0;
 }
 
 .cast-device-scroll {
   max-height: min(172px, calc(100vh - 260px));
+
   min-height: 0;
 }
 
 .cast-device-scroll :deep(.scrollbar-view) {
   display: grid;
+
   gap: 5px;
+
   padding-right: 4px;
 }
 
 .cast-section-title {
   display: flex;
+
   align-items: baseline;
+
   justify-content: space-between;
+
   gap: 8px;
+
   padding: 1px 2px 0;
 }
 
 .cast-device-row {
   position: relative;
+
   display: grid;
+
   grid-template-columns: minmax(0, 1fr);
+
   width: 100%;
+
   min-height: 50px;
+
   align-items: center;
+
   gap: 8px;
+
   padding: 7px 9px;
+
   border: 1px solid transparent;
+
   border-radius: var(--radius-item);
+
   color: var(--color-text-main);
+
   background: transparent;
+
   text-align: left;
 }
 
@@ -489,22 +527,31 @@ onUnmounted(() => {
 .cast-device-row.active,
 .cast-device-row.connecting {
   border-color: color-mix(in srgb, var(--color-primary) 20%, transparent);
+
   background: var(--control-hover-bg);
 }
 
 .cast-device-row.active {
   border-color: color-mix(in srgb, var(--color-primary) 18%, transparent);
+
   background: color-mix(in srgb, var(--color-primary) 6%, transparent);
 }
 
 .cast-device-row.active::before {
   content: '';
+
   position: absolute;
+
   left: 4px;
+
   top: 8px;
+
   bottom: 8px;
+
   width: 3px;
+
   border-radius: 999px;
+
   background: var(--color-primary);
 }
 
@@ -518,10 +565,15 @@ onUnmounted(() => {
 
 .cast-device-row-expanded {
   grid-template-columns: 1fr;
+
   align-items: stretch;
+
   gap: 7px;
+
   padding: 7px;
+
   border-color: color-mix(in srgb, var(--color-primary) 22%, transparent);
+
   background: color-mix(in srgb, var(--color-primary) 6%, var(--control-hover-bg));
 }
 
@@ -531,8 +583,11 @@ onUnmounted(() => {
 
 .cast-pin-form {
   display: grid;
+
   grid-template-columns: minmax(0, 1fr) auto;
+
   gap: 6px;
+
   align-items: center;
 }
 
@@ -542,10 +597,15 @@ onUnmounted(() => {
 
 .cast-pin-input :deep(.cast-pin-input-control) {
   border-color: var(--control-border);
+
   border-radius: var(--radius-control);
+
   background: color-mix(in srgb, var(--floating-surface-bg) 84%, transparent);
+
   color: var(--color-text-main);
+
   font-size: 12px;
+
   font-weight: 650;
 }
 
@@ -555,21 +615,34 @@ onUnmounted(() => {
 
 .cast-pin-input :deep(button[type='button']) {
   right: 5px;
+
   width: 20px;
+
   height: 20px;
+
   color: var(--icon-main);
 }
 
 .cast-pin-input :deep(button[type='button']:hover) {
   color: var(--color-text-main);
+
   background: var(--control-hover-bg);
 }
 
 .cast-pin-submit {
   --button-height: var(--control-height-small);
+
   border-radius: var(--radius-control);
+
   font-size: 12px;
+
   font-weight: 800;
+
   white-space: nowrap;
+}
+
+.cast-xiaomi-account {
+  padding-top: 6px;
+  border-top: 1px solid var(--control-border);
 }
 </style>
