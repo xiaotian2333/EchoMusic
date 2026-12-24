@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { vTooltip } from '@/components/ui/tooltip';
 import CastDeviceInfo from './CastDeviceInfo.vue';
-import XiaomiCastAccount from './XiaomiCastAccount.vue';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
@@ -9,7 +8,7 @@ import Input from '@/components/ui/Input.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import Switch from '@/components/ui/Switch.vue';
 import { openSettingsDialog } from '@/composables/useSettingsDialog';
-import { iconCast, iconLoader2, iconRefreshCw, iconSettings } from '@/icons';
+import { iconCast, iconLoader2, iconRefreshCw, iconSettings, iconX } from '@/icons';
 import { useOutputStore, type OutputTargetView } from '@/stores/output';
 import { useSettingStore } from '@/stores/setting';
 
@@ -17,6 +16,7 @@ const output = useOutputStore();
 const settingStore = useSettingStore();
 const pin = ref('');
 const pinTarget = ref('');
+const xiaomiLoginTipDismissed = ref(false);
 const emit = defineEmits<{ close: [] }>();
 
 // 合并全部远端投放设备（DLNA / AirPlay / 小米音箱）到同一列表，由设备行内的来源 tag 区分。
@@ -27,6 +27,10 @@ const airplayTargets = computed(() =>
   output.visibleTargets.filter((target) => target.protocol === 'airplay'),
 );
 const remoteActive = computed(() => output.snapshot && output.snapshot.protocol !== 'local');
+// 未登录小米时的一次性内联提示：不自动消失，仅由用户点击关闭按钮隐藏；下次重开弹窗仍未登录则再次出现。
+const showXiaomiLoginTip = computed(
+  () => !xiaomiLoginTipDismissed.value && Boolean(output.xiaomiAuth && !output.xiaomiAuth.loggedIn),
+);
 const remoteDeviceCount = computed(() => remoteTargets.value.length);
 const activeProtocolLabel = computed(() => {
   if (output.snapshot?.protocol === 'dlna') return 'DLNA 投放';
@@ -90,6 +94,11 @@ function submitPin(): void {
 
 function openCastSettings(): void {
   openSettingsDialog('cast');
+}
+
+function goToXiaomiLogin(): void {
+  openCastSettings();
+  emit('close');
 }
 
 onMounted(() => {
@@ -227,8 +236,23 @@ onUnmounted(() => {
       </Scrollbar>
     </div>
 
-    <div class="cast-xiaomi-account">
-      <XiaomiCastAccount variant="popover" />
+    <div v-if="showXiaomiLoginTip" class="cast-xiaomi-tip" role="status">
+      <span class="cast-xiaomi-tip-text">
+        <strong>小米音箱未登录</strong>
+        <small>登录后可投放至小米 / 小爱音箱</small>
+      </span>
+      <div class="cast-xiaomi-tip-actions">
+        <Button variant="secondary" size="xs" @click="goToXiaomiLogin">去登录</Button>
+        <button
+          v-tooltip="'关闭提示'"
+          type="button"
+          class="cast-xiaomi-tip-close"
+          aria-label="关闭小米登录提示"
+          @click="xiaomiLoginTipDismissed = true"
+        >
+          <Icon :icon="iconX" width="13" height="13" />
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -641,8 +665,58 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.cast-xiaomi-account {
-  padding-top: 6px;
-  border-top: 1px solid var(--control-border);
+.cast-xiaomi-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 24%, var(--control-border));
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--color-primary) 7%, var(--control-muted-bg));
+}
+
+.cast-xiaomi-tip-text {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  line-height: 1.35;
+}
+
+.cast-xiaomi-tip-text strong {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.cast-xiaomi-tip-text small {
+  font-size: 10px;
+  color: var(--color-text-secondary);
+}
+
+.cast-xiaomi-tip-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.cast-xiaomi-tip-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.cast-xiaomi-tip-close:hover {
+  background: var(--control-hover-bg);
+  color: var(--color-text-main);
 }
 </style>

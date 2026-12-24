@@ -211,7 +211,7 @@ defineExpose({ startQr, submitPassToken });
       </Button>
     </div>
 
-    <div v-if="auth?.loggedIn" class="xiaomi-more">
+    <div v-if="isSettings && auth?.loggedIn" class="xiaomi-more">
       <button
         type="button"
         class="xiaomi-more-toggle"
@@ -263,7 +263,7 @@ defineExpose({ startQr, submitPassToken });
         </div>
       </div>
 
-      <div class="xiaomi-more">
+      <div v-if="isSettings" class="xiaomi-more">
         <button
           type="button"
           class="xiaomi-more-toggle"
