@@ -1,483 +1,112 @@
 /**
- * 宿主输出会话。播放命令仍走既有 player:*；DLNA 原曲由这里接管，
- * AirPlay 继续用本机解码，只在旁边做发送、冲洗和音量。
+ * 宿主输出会话门面与路由协调者。
+ *
+ * 职责边界：
+ * - 本类只持有跨协议共享的路由状态（mode/link/sessionToken/routeEpoch/commands 串行队列）、
+ *   本机路由切换、公共 snapshot/targets 聚合与 IPC 门面薄委托；
+ * - DLNA / AirPlay / 小米音箱各自的设备发现缓存、握手连接、轮询/监视定时器、订阅退订与协议专属控制，
+ *   全部由 `drivers/` 下对应的 `DlnaSessionDriver` / `AirplaySessionDriver` / `XiaomiSessionDriver` 承担；
+ * - 驱动通过 `SessionDriverContext`（由本类实现）读写共享会话字段与请求 publish/loseLink/stopRemote，
+ *   共享串行队列 `runRoute` / `commands` 仍单点收敛在本类。
  * 断线暂停并保留队列，不自动改回本机外放。
  */
-import { EventEmitter } from 'node:events';
-import { randomBytes } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
 import type {
+  OutputInitialMedia,
   OutputSessionSnapshot,
   OutputTargetEntry,
-  OutputTrackMeta,
-  OutputInitialMedia,
 } from '../../shared/playbackOutput';
-import { DEFAULT_PLAYER_VOLUME } from '../../shared/playback';
 import { CommandGate } from './commandGate';
-import { decideMediaDelivery, type RelaySource } from '../mediaTransport/delivery';
-import {
-  DlnaBackend,
-  type UpnpDeviceSnapshot,
-  type UpnpNativeLike,
-} from '../mediaTransport/dlnaAdapter';
-import { XiaomiBackend, type XiaomiControlLike } from '../mediaTransport/xiaomiAdapter';
-import {
-  isXiaomiNoFlacHardware,
-  type XiaomiAuthStatus,
-  type XiaomiDeliveryMode,
-  type XiaomiDeviceInfo,
-} from '../../shared/xiaomiCast';
-import { MediaServer } from '../mediaTransport/mediaServer';
-import {
-  endpointAllowed,
-  findService,
-  hostOf,
-  isTransportOffline,
-  parseUpnpTime,
-  renewEvent,
-  subscribeEvent,
-  unsubscribeEvent,
-} from '../mediaTransport/upnpClient';
+import { DlnaSessionDriver } from './drivers/dlnaSessionDriver';
+import { AirplaySessionDriver } from './drivers/airplaySessionDriver';
+import { XiaomiSessionDriver } from './drivers/xiaomiSessionDriver';
+import { defaultSchedule } from './drivers/driverUtils';
+import type {
+  AirplayScanStats,
+  AirplayTarget,
+  DlnaTarget,
+  DriverStatePayload,
+  HostTrackMeta,
+  OutputHostDeps,
+  RouteMode,
+  SessionDriverContext,
+  XiaomiTarget,
+} from './drivers/types';
+import type { DlnaDeviceEntry } from './drivers/types';
+import type { XiaomiDeviceInfo } from '../../shared/xiaomiCast';
+import type { AirplayDeviceInfo, DlnaDescriptionFailure } from './drivers/types';
 
-export interface LocalTransport {
-  multiSource?(): boolean;
-  beginSourceChange(): number;
-  loadFile(url: string, requestId?: number): Promise<{ seq: number; duration: number } | null>;
-  pause(): Promise<void>;
-  play(requestId?: number): Promise<void>;
-  stop(): Promise<void>;
-  seek(time: number): Promise<void>;
-  setVolume(volume: number): Promise<void>;
-  getState(): {
-    playing?: boolean;
-    paused?: boolean;
-    timePos?: number;
-    duration?: number;
-    volume?: number;
-    path?: string;
-    trackSeq?: number;
-  } | null;
-  setAudioOutput?(deviceName: string, exclusive: boolean): Promise<void>;
-  getAudioDevices?(): Promise<Array<{ name: string; description: string; isDefault?: boolean }>>;
-  setAirplayTap?(port: number, enabled: boolean): Promise<void>;
-  setAirplayEpoch?(epoch: number): Promise<void>;
-  getAirplayTapStats?(): {
-    enabled: boolean;
-    epoch: number;
-    queuedFrames: number;
-    queuedBytes: number;
-    writtenFrames: number;
-    writtenBytes: number;
-    overruns: number;
-    writeErrors: number;
-  } | null;
-}
+// 保持原有从 outputHost 导入公共类型的模块（如 IPC）无需修改路径。
+export type {
+  LocalTransport,
+  AirplayDeviceInfo,
+  AirplayStatus,
+  AirplayControl,
+  GenaPort,
+  HostTrackMeta,
+  OutputHostDeps,
+  DlnaDescriptionFailure,
+} from './drivers/types';
 
-export interface AirplayDeviceInfo {
-  id: string;
-  name: string;
-  model?: string;
-  addresses?: string[];
-  needsPin: boolean;
-  supportsAirplay2?: boolean;
-  supportsRaop?: boolean;
-}
-
-export interface AirplayStatus {
-  connected: boolean;
-  delaySec: number;
-  format: string;
-  inputBits: number;
-  error?: string;
-  feederReceivedFrames?: number;
-  feederSentFrames?: number;
-  feederSendErrors?: number;
-}
-
-/** 原生 AirPlay 发送。发现或 SETUP 成功不等于已经在送音频。 */
-export interface AirplayControl {
-  available: boolean;
-  discoveryBackend?: () => string;
-  discover(timeoutMs: number): Promise<AirplayDeviceInfo[]>;
-  discoverEach?(
-    timeoutMs: number,
-    onDevice: (device: AirplayDeviceInfo) => void,
-  ): Promise<AirplayDeviceInfo[]>;
-  connect(
-    id: string,
-    pin?: string,
-    initialVolume?: number,
-  ): Promise<{ ok: boolean; error?: string; format?: string; pcmPort?: number }>;
-  disconnect(): Promise<void>;
-  pause(): Promise<void>;
-  resume(): Promise<void>;
-  seek(seconds: number): Promise<number>;
-  stop(): Promise<void>;
-  setVolume(volume: number): Promise<void>;
-  flushTrack(): Promise<number>;
-  status(): AirplayStatus;
-  clearRecords?(): Promise<void>;
-}
-
-export interface GenaPort {
-  start(port?: number): Promise<number>;
-  stop(): Promise<void>;
-  callbackUrl(instance: string, token?: string): string;
-  armToken(token: string): void;
-  disarmToken(token: string): void;
-  trackSubscription(sid: string): void;
-  untrackSubscription(sid: string): void;
-}
-
-export interface HostTrackMeta extends OutputTrackMeta {
-  mime?: string;
-  headers?: Record<string, string>;
-}
-
-export interface OutputHostDeps {
-  now?: () => number;
-  log?: (level: 'info' | 'warn' | 'error', message: string) => void;
-  local: LocalTransport;
-  emitPlayer?: (event: string, ...args: unknown[]) => void;
-  emitOutput?: (event: { type: string; payload?: unknown }) => void;
-  native?: UpnpNativeLike | null;
-  airplay?: AirplayControl | null;
-  xiaomi?: XiaomiControlLike | null;
-  xiaomiAuthStatus?: () => XiaomiAuthStatus | null;
-  xiaomiDeliveryMode?: () => XiaomiDeliveryMode;
-  media?: MediaServer;
-  /** 单测允许回环中转；正式环境设备访问不了 127.0.0.1。 */
-  allowLoopbackRelay?: boolean;
-  gena?: GenaPort | null;
-  subscribe?: typeof subscribeEvent;
-  renew?: typeof renewEvent;
-  unsubscribe?: typeof unsubscribeEvent;
-  localNetworkIdentity?: () => { addresses: string[]; macs: string[] };
-  runAirplayDiagnostics?: () => void;
-  schedule?: (fn: () => void, ms: number) => { cancel(): void };
-}
-
-interface DlnaTarget {
-  kind: 'dlna';
-  targetId: string;
-  location: string;
-  displayName: string;
-  server: string;
-  manufacturer?: string;
-  manufacturerUrl?: string;
-  modelName?: string;
-  modelDescription?: string;
-  modelNumber?: string;
-  modelUrl?: string;
-  serialNumber?: string;
-  udn?: string;
-  upc?: string;
-  presentationUrl?: string;
-  st?: string;
-  interface?: string;
-  maxAgeSec?: number;
-}
-
-/** SSDP 已发现、但设备描述读取失败的设备。 */
-export interface DlnaDescriptionFailure {
-  usn: string;
-  location: string;
-  error: string;
-}
-
-interface DlnaDeviceEntry {
-  usn: string;
-  location: string;
-  server?: string;
-  name?: string;
-  manufacturer?: string;
-  manufacturerUrl?: string;
-  modelName?: string;
-  modelDescription?: string;
-  modelNumber?: string;
-  modelUrl?: string;
-  serialNumber?: string;
-  udn?: string;
-  upc?: string;
-  presentationUrl?: string;
-  st?: string;
-  interface?: string;
-  maxAgeSec?: number;
-}
-
-interface AirplayTarget {
-  kind: 'airplay';
-  targetId: string;
-  displayName: string;
-  model?: string;
-  addresses?: string[];
-  needsPin: boolean;
-  supportsAirplay2?: boolean;
-  supportsRaop?: boolean;
-}
-
-interface XiaomiTarget {
-  kind: 'xiaomi';
-  targetId: string;
-  displayName: string;
-  hardware: string;
-  model: string;
-  miotDid: string;
-}
-
-function xiaomiTargetNote(target: XiaomiTarget): string | undefined {
-  return compactJoin([target.hardware, target.model, '小米云投放']) || undefined;
-}
-
-type RouteMode = 'local' | 'dlna' | 'airplay' | 'xiaomi';
-
-const OFFLINE_LIMIT = 3;
-const VOLUME_GUARD_MS = 1000;
-const DLNA_POLL_LOG_INTERVAL_MS = 30_000;
-
-function normalizeAddress(value: string): string {
-  return (
-    value
-      .trim()
-      .toLowerCase()
-      .replace(/^::ffff:/, '')
-      .split('%')[0] ?? ''
-  );
-}
-
-function normalizeMac(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^0-9a-f]/g, '');
-}
-
-function hasDlnaTargetChanged(previous: DlnaTarget, next: DlnaTarget): boolean {
-  return (
-    previous.location !== next.location ||
-    previous.displayName !== next.displayName ||
-    previous.server !== next.server ||
-    previous.manufacturer !== next.manufacturer ||
-    previous.manufacturerUrl !== next.manufacturerUrl ||
-    previous.modelName !== next.modelName ||
-    previous.modelDescription !== next.modelDescription ||
-    previous.modelNumber !== next.modelNumber ||
-    previous.modelUrl !== next.modelUrl ||
-    previous.serialNumber !== next.serialNumber ||
-    previous.udn !== next.udn ||
-    previous.upc !== next.upc ||
-    previous.presentationUrl !== next.presentationUrl ||
-    previous.st !== next.st ||
-    previous.interface !== next.interface
-  );
-}
-
-function formatDlnaTarget(target: DlnaTarget): string {
-  const parts = [`${target.displayName}`, `id=${target.targetId}`, `location=${target.location}`];
-  if (target.manufacturer) parts.push(`manufacturer=${target.manufacturer}`);
-  if (target.manufacturerUrl) parts.push(`manufacturerUrl=${target.manufacturerUrl}`);
-  if (target.modelName) parts.push(`model=${target.modelName}`);
-  if (target.modelDescription) parts.push(`modelDescription=${target.modelDescription}`);
-  if (target.modelNumber) parts.push(`modelNumber=${target.modelNumber}`);
-  if (target.modelUrl) parts.push(`modelUrl=${target.modelUrl}`);
-  if (target.serialNumber) parts.push(`serial=${target.serialNumber}`);
-  if (target.udn) parts.push(`udn=${target.udn}`);
-  if (target.upc) parts.push(`upc=${target.upc}`);
-  if (target.presentationUrl) parts.push(`presentationUrl=${target.presentationUrl}`);
-  if (target.server) parts.push(`server=${target.server}`);
-  if (target.st) parts.push(`st=${target.st}`);
-  if (target.interface) parts.push(`from=${target.interface}`);
-  return parts.join(', ');
-}
-
-function hostLabelFromLocation(location: string): string {
-  try {
-    // 只要主机名：端口对识别设备没有帮助，却会在窄面板里挤掉设备名。
-    return new URL(location).hostname;
-  } catch {
-    return '';
-  }
-}
-
-function describeUrlForLog(value: string): string {
-  try {
-    const parsed = new URL(value);
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-  } catch {
-    const queryIndex = value.indexOf('?');
-    return queryIndex >= 0 ? value.slice(0, queryIndex) : value;
-  }
-}
-
-function compactJoin(parts: Array<string | undefined | null>): string {
-  const seen = new Set<string>();
-  const kept: string[] = [];
-  for (const part of parts) {
-    // 设备常把型号同时填进 modelName 和 modelNumber，去重后才不会显示成
-    // `S12 · S12` 这种在窄面板里毫无信息量的重复。
-    const value = String(part ?? '').trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    kept.push(value);
-  }
-  return kept.join(' · ');
-}
-
-function dlnaTargetNote(target: DlnaTarget): string | undefined {
-  const model = compactJoin([
-    target.manufacturer,
-    target.modelName,
-    target.modelNumber,
-    target.serialNumber,
-  ]);
-  const host = hostLabelFromLocation(target.location) || target.interface;
-  return compactJoin([model, host]) || undefined;
-}
-
-function primaryNetworkAddress(addresses?: string[]): string | undefined {
-  const normalized = (addresses ?? []).map(normalizeAddress).filter(Boolean);
-  return (
-    normalized.find((address) => /^\d+\.\d+\.\d+\.\d+$/.test(address) && address !== '127.0.0.1') ??
-    normalized.find((address) => address !== '::1' && address !== '127.0.0.1') ??
-    normalized[0]
-  );
-}
-
-function airplayTargetNote(target: AirplayTarget): string | undefined {
-  return (
-    compactJoin([
-      target.supportsRaop && target.supportsAirplay2 === false ? 'AirPlay 1' : undefined,
-      target.needsPin ? '需要 PIN' : undefined,
-      target.model,
-      primaryNetworkAddress(target.addresses),
-    ]) || undefined
-  );
-}
-
-function formatAirplayTarget(target: AirplayTarget): string {
-  const parts = [`${target.displayName}`, `id=${target.targetId}`];
-  if (target.model) parts.push(`model=${target.model}`);
-  if (target.addresses?.length) parts.push(`addresses=${target.addresses.join('/')}`);
-  if (target.needsPin) parts.push('pin=required');
-  if (target.supportsAirplay2 === false) parts.push('airplay2=unsupported');
-  if (target.supportsRaop) parts.push('raop=supported');
-  return parts.join(', ');
-}
-
-function airplayConnectErrorMessage(error?: string): string {
-  switch (error) {
-    case 'pin-required':
-      return '请输入 AirPlay 密码或设备屏幕上显示的验证码';
-    case 'pin-invalid':
-      return 'AirPlay 密码或验证码不正确，请重新输入';
-    case 'airplay-permission-required':
-      return '设备拒绝了 AirPlay 连接，请在接收设备上允许 EchoMusic 后重试';
-    case 'airplay-mfi-required':
-      return '该 AirPlay 设备需要 Apple MFi 硬件认证，EchoMusic 当前无法连接';
-    default:
-      return error || 'AirPlay 连接失败';
-  }
-}
-
-function dlnaConnectErrorMessage(error: unknown, fallback: string): string {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/\b(401|403)\b|unauthorized|forbidden/i.test(message)) {
-    return '设备要求授权，请在设备端允许当前网络后重试';
-  }
-  return error instanceof Error ? error.message : fallback;
-}
-
-function readLocalNetworkIdentity(): { addresses: string[]; macs: string[] } {
-  const addresses = new Set<string>();
-  const macs = new Set<string>();
-  for (const entries of Object.values(networkInterfaces())) {
-    for (const entry of entries ?? []) {
-      if (entry.address) addresses.add(normalizeAddress(entry.address));
-      const mac = normalizeMac(entry.mac || '');
-      if (mac && mac !== '000000000000') macs.add(mac);
-    }
-  }
-  return { addresses: [...addresses], macs: [...macs] };
-}
-
-interface AirplayScanStats {
-  found: number;
-  accepted: number;
-  filteredLocal: number;
-}
-
-export class OutputHost {
-  private readonly now: () => number;
-  private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
-  private readonly commands = new CommandGate();
+export class OutputHost implements SessionDriverContext {
+  readonly now: () => number;
+  readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
+  readonly commands = new CommandGate();
   private routeTail: Promise<void> = Promise.resolve();
   /** 装载只串行校验路由，不占用交接队列；装载期间仍禁止投放接管。 */
   private localPlaybackFlights = 0;
-  private shuttingDown = false;
+  shuttingDown = false;
   private shutdownFlight: Promise<void> | null = null;
-  private readonly volumes = new Map<string, number>();
-  private readonly dlnaTargets = new Map<string, DlnaTarget>();
-  private readonly airplayTargets = new Map<string, AirplayTarget>();
-  private readonly xiaomiTargets = new Map<string, XiaomiTarget>();
-  private localDevices: OutputTargetEntry[] = [];
-  private mode: RouteMode = 'local';
-  private link: 'up' | 'lost' = 'up';
-  private enabled = false;
-  private browsing = false;
-  private routeEpoch = 0;
-  private sessionToken = 0;
-  private backend: DlnaBackend | XiaomiBackend | null = null;
-  private backendBus: EventEmitter | null = null;
-  private device: UpnpDeviceSnapshot | null = null;
-  private sinkInfo: string | null = null;
-  private trackMeta: HostTrackMeta = {};
-  private originalUrl = '';
-  private mediaSessionId = 'output';
-  private activeToken: string | null = null;
-  private playing = false;
-  private position = 0;
-  private duration = 0;
-  private trackSeq = 0;
-  private playerTrackSeq = 0;
-  private deviceVolume: number | null = null;
-  private savedLocalVolume: number | null = null;
-  private volumeGuardUntil = 0;
-  private takenOver = false;
-  private offlineStreak = 0;
-  private diagnostics = '网络播放未开启';
-  private pollTimer: { cancel(): void } | null = null;
-  private positionTimer: { cancel(): void } | null = null;
-  private renewTimer: { cancel(): void } | null = null;
-  private readonly tapStatsTimers = new Set<{ cancel(): void }>();
-  private subscription: { sid: string; url: string; host: string } | null = null;
-  private pendingCallbackToken: string | null = null;
-  private airplayFormat = '';
-  private airplayPaused = false;
-  private sourceStale = false;
-  private refreshFlight: Promise<OutputTargetEntry[]> | null = null;
-  private airplayScanFlight: Promise<void> | null = null;
-  private airplayConnecting = false;
-  private airplayScanToken = 0;
-  private airplayRescanRequested = false;
-  private loggedAirplayDiscoveryBackend = '';
-  private loggedLocalAirplayIds = new Set<string>();
-  private lastDlnaPollLogAt = 0;
-  private lastDlnaPollLogKey = '';
-  /** SSDP 找到了设备但设备描述读取失败的记录，用于在 UI 上说明原因。 */
-  private dlnaDescriptionFailures: DlnaDescriptionFailure[] = [];
-  /** DLNA SSDP 扫描正在进行。由 outputRuntime 在扫描 flight 前后置位。 */
-  private dlnaScanning = false;
-  private xiaomiRefreshing = false;
-  private xiaomiRefreshFlight: Promise<void> | null = null;
-  private xiaomiPollInFlight = false;
-  private lastXiaomiStatusCode = -2;
-  private lastXiaomiStatusLogAt = 0;
-  private lastXiaomiPublishedSeek = '';
-  private lastXiaomiPublishedRelayed: boolean | undefined = undefined;
+  volumes = new Map<string, number>();
 
-  constructor(private readonly deps: OutputHostDeps) {
+  private readonly dlnaDriver: DlnaSessionDriver;
+  private readonly airplayDriver: AirplaySessionDriver;
+  private readonly xiaomiDriver: XiaomiSessionDriver;
+
+  private localDevices: OutputTargetEntry[] = [];
+  mode: RouteMode = 'local';
+  link: 'up' | 'lost' = 'up';
+  private enabled = false;
+  browsing = false;
+  routeEpoch = 0;
+  sessionToken = 0;
+  targetId: string | null = null;
+  targetName = '';
+  trackMeta: HostTrackMeta = {};
+  originalUrl = '';
+  mediaSessionId = 'output';
+  activeToken: string | null = null;
+  playing = false;
+  position = 0;
+  duration = 0;
+  trackSeq = 0;
+  playerTrackSeq = 0;
+  deviceVolume: number | null = null;
+  savedLocalVolume: number | null = null;
+  volumeGuardUntil = 0;
+  takenOver = false;
+  offlineStreak = 0;
+  diagnostics = '网络播放未开启';
+  sourceStale = false;
+  private refreshFlight: Promise<OutputTargetEntry[]> | null = null;
+
+  constructor(readonly deps: OutputHostDeps) {
     this.now = deps.now ?? (() => Date.now());
     this.log = deps.log ?? (() => {});
+    this.dlnaDriver = new DlnaSessionDriver(this);
+    this.airplayDriver = new AirplaySessionDriver(this);
+    this.xiaomiDriver = new XiaomiSessionDriver(this);
+  }
+
+  /** 当前远端原曲驱动（仅 dlna / xiaomi 时非空），宿主公共控制只面向统一契约。 */
+  private get activeRemote() {
+    if (this.mode === 'dlna') return this.dlnaDriver;
+    if (this.mode === 'xiaomi') return this.xiaomiDriver;
+    return null;
+  }
+
+  /** 当前活动后端兼容访问（供 setTrackMeta 与既有运行时/测试读取），由各驱动自持。 */
+  get backend() {
+    return this.activeRemote?.backend ?? null;
   }
 
   private assertLocalPlayback(): void {
@@ -522,17 +151,13 @@ export class OutputHost {
     return !this.shuttingDown && this.enabled;
   }
 
-  /**
-   * 是否真的在扫描。
-   *
-   * 由扫描生命周期驱动，而不是靠 `diagnostics` 的文案前缀猜测：文案会因为
-   * 描述失败、AirPlay 未构建等原因停在不同字符串上，用它判断会让刷新按钮在
-   * 扫描早已结束后继续转圈。
-   */
+  /** 是否真的在扫描：由各协议扫描生命周期标志聚合，不依赖 diagnostics 文案猜测。 */
   get searching(): boolean {
     return (
       this.wantsScan &&
-      (this.airplayScanFlight !== null || this.dlnaScanning || this.xiaomiRefreshing)
+      (this.airplayDriver.scanFlightActive ||
+        this.dlnaDriver.scanning ||
+        this.xiaomiDriver.refreshing)
     );
   }
 
@@ -543,12 +168,9 @@ export class OutputHost {
   setEnabled(enabled: boolean): void {
     if (this.shuttingDown) return;
     this.enabled = enabled;
+    this.airplayDriver.noteEnabledChanged(enabled, this.browsing);
     if (!enabled) {
-      this.airplayScanToken += 1;
-      this.airplayRescanRequested = false;
       this.diagnostics = '网络播放未开启';
-    } else if (this.browsing && this.airplayScanFlight) {
-      this.airplayRescanRequested = true;
     }
     this.publish();
   }
@@ -565,235 +187,40 @@ export class OutputHost {
     if (this.backend) void this.backend.setTrackMeta(this.trackMeta);
   }
 
-  /**
-   * 置位/清位 DLNA 扫描状态，供 `searching` 判定使用。
-   *
-   * SSDP 的一次 `search()` 是固定三轮（约 7 秒），有明确的开始与结束；
-   * UI 的「正在搜索」应该跟随这个真实生命周期，而不是跟随 diagnostics 文案。
-   */
   noteDlnaScanning(scanning: boolean): void {
-    if (this.shuttingDown) return;
-    if (this.dlnaScanning === scanning) return;
-    this.dlnaScanning = scanning;
-    this.publish();
+    this.dlnaDriver.noteScanning(scanning);
   }
 
-  /**
-   * 记录 SSDP 已发现、但设备描述读取失败的设备。
-   *
-   * 这些设备无法出现在投放列表里，用户只会看到「没有找到设备」。把原因带到
-   * `diagnostics`，让「设备描述不合规」这类问题不再表现为「搜不到设备」。
-   */
   noteDlnaDescriptionFailures(failures: DlnaDescriptionFailure[]): void {
-    if (this.shuttingDown) return;
-    const previous = this.dlnaDescriptionFailures;
-    const unchanged =
-      previous.length === failures.length &&
-      previous.every((entry, index) => {
-        const next = failures[index];
-        return next.usn === entry.usn && next.error === entry.error;
-      });
-    if (unchanged) return;
-    this.dlnaDescriptionFailures = failures;
-    if (failures.length > 0) {
-      const first = failures[0];
-      this.log(
-        'warn',
-        `DLNA 设备描述不可用: ${failures.length} 台，最新 ${first.usn} -> ${first.error}`,
-      );
-    }
-    this.publish();
-  }
-
-  /** 描述失败时的用户提示；没有失败返回空串。 */
-  private dlnaFailureDiagnostics(): string {
-    const failures = this.dlnaDescriptionFailures;
-    if (failures.length === 0) return '';
-    if (failures.length === 1) {
-      return `已发现 1 台 DLNA 设备，但读取设备描述失败：${failures[0].error}`;
-    }
-    return `已发现 ${failures.length} 台 DLNA 设备，但读取设备描述失败：${failures[0].error}`;
+    this.dlnaDriver.noteDescriptionFailures(failures);
   }
 
   noteDlnaDevices(entries: DlnaDeviceEntry[]): void {
-    if (this.shuttingDown) return;
-    const seen = new Set<string>();
-    for (const entry of entries) {
-      if (!entry.usn || !hostOf(entry.location)) continue;
-      seen.add(entry.usn);
-      const previous = this.dlnaTargets.get(entry.usn);
-      const displayName = pickDlnaDisplayName(entry, previous?.displayName);
-      const target: DlnaTarget = {
-        kind: 'dlna',
-        targetId: entry.usn,
-        location: entry.location,
-        displayName,
-        server: entry.server || previous?.server || '',
-        manufacturer: entry.manufacturer || previous?.manufacturer,
-        manufacturerUrl: entry.manufacturerUrl || previous?.manufacturerUrl,
-        modelName: entry.modelName || previous?.modelName,
-        modelDescription: entry.modelDescription || previous?.modelDescription,
-        modelNumber: entry.modelNumber || previous?.modelNumber,
-        modelUrl: entry.modelUrl || previous?.modelUrl,
-        serialNumber: entry.serialNumber || previous?.serialNumber,
-        udn: entry.udn || previous?.udn,
-        upc: entry.upc || previous?.upc,
-        presentationUrl: entry.presentationUrl || previous?.presentationUrl,
-        st: entry.st || previous?.st,
-        interface: entry.interface || previous?.interface,
-        maxAgeSec: entry.maxAgeSec ?? previous?.maxAgeSec,
-      };
-      this.dlnaTargets.set(entry.usn, target);
-      if (!previous) {
-        this.log('info', `DLNA 发现设备: ${formatDlnaTarget(target)}`);
-      } else if (hasDlnaTargetChanged(previous, target)) {
-        this.log('info', `DLNA 设备更新: ${formatDlnaTarget(target)}`);
-      }
-    }
-    // 搜索刚开始时缓存可能还是空的，不能据此把活动会话判成离线。
-    if (seen.size > 0) {
-      for (const id of [...this.dlnaTargets.keys()]) {
-        if (!seen.has(id)) {
-          const removed = this.dlnaTargets.get(id);
-          this.dlnaTargets.delete(id);
-          if (removed) this.log('info', `DLNA 设备离线: ${formatDlnaTarget(removed)}`);
-          if (this.mode === 'dlna' && this.device && this.targetId === id) {
-            void this.loseLink('device-offline');
-          }
-        }
-      }
-    }
-    this.publish();
+    this.dlnaDriver.noteDevices(entries);
   }
 
   removeDlnaDevice(usn: string): void {
-    if (this.shuttingDown) return;
-    const removed = this.dlnaTargets.get(usn);
-    if (!this.dlnaTargets.delete(usn)) return;
-    if (removed) this.log('info', `DLNA 设备离线: ${formatDlnaTarget(removed)}`);
-    if (this.mode === 'dlna' && this.device && this.targetId === usn) {
-      void this.loseLink('device-offline');
-    }
-    this.publish();
+    this.dlnaDriver.removeDevice(usn);
   }
 
   noteXiaomiDevices(devices: XiaomiDeviceInfo[]): void {
-    if (this.shuttingDown) return;
-    const seen = new Set<string>();
-    for (const device of devices) {
-      const id = String(device.deviceId ?? '').trim();
-      if (!id) continue;
-      seen.add(id);
-      const displayName = device.name?.trim() || device.model?.trim() || '小米音箱';
-      this.xiaomiTargets.set(id, {
-        kind: 'xiaomi',
-        targetId: id,
-        displayName,
-        hardware: device.hardware ?? '',
-        model: device.model ?? '',
-        miotDid: device.miotDid ?? '',
-      });
-    }
-    for (const id of [...this.xiaomiTargets.keys()]) {
-      if (!seen.has(id)) {
-        this.xiaomiTargets.delete(id);
-        // 云端列表移除当前活动音箱不等于传输断开；只有状态轮询确认离线才 loseLink。
-      }
-    }
-    this.publish();
+    this.xiaomiDriver.noteDevices(devices);
   }
 
-  /** 从小米云拉取账号下的音箱列表并刷新投放目标（并发去重）。 */
   refreshXiaomiDevices(): Promise<void> {
-    if (this.xiaomiRefreshFlight) return this.xiaomiRefreshFlight;
-    this.xiaomiRefreshFlight = (async () => {
-      const loggedIn = this.deps.xiaomiAuthStatus?.()?.loggedIn !== false;
-      if (!this.deps.xiaomi?.available || !loggedIn || this.shuttingDown) {
-        if (this.xiaomiTargets.size > 0) this.noteXiaomiDevices([]);
-        return;
-      }
-      this.xiaomiRefreshing = true;
-      this.publish();
-      try {
-        const devices = await this.deps.xiaomi.listDevices();
-        if (this.shuttingDown) return;
-        this.noteXiaomiDevices(devices);
-      } catch (error) {
-        this.log(
-          'warn',
-          `小米音箱云端列表获取失败: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      } finally {
-        this.xiaomiRefreshing = false;
-        this.publish();
-      }
-    })().finally(() => {
-      this.xiaomiRefreshFlight = null;
-    });
-    return this.xiaomiRefreshFlight;
+    return this.xiaomiDriver.refreshDevices();
   }
 
-  /** 登录态变化后刷新目标并广播给渲染层。 */
   notifyXiaomiAuthChanged(): void {
-    if (this.shuttingDown) return;
-    if (!this.deps.xiaomiAuthStatus?.()?.loggedIn) {
-      this.xiaomiTargets.clear();
-    }
-    if (this.wantsScan && this.deps.xiaomiAuthStatus?.()?.loggedIn) {
-      void this.refreshXiaomiDevices();
-    }
-    this.publish();
+    this.xiaomiDriver.notifyAuthChanged();
   }
 
   noteAirplayDevices(
     devices: AirplayDeviceInfo[],
     options: { pruneMissing?: boolean } = {},
   ): AirplayScanStats {
-    if (this.shuttingDown) return { found: devices.length, accepted: 0, filteredLocal: 0 };
-    const pruneMissing = options.pruneMissing ?? true;
-    const seen = new Set<string>();
-    let filteredLocal = 0;
-    const localIdentity = this.deps.localNetworkIdentity?.() ?? readLocalNetworkIdentity();
-    const localAddresses = new Set(localIdentity.addresses.map(normalizeAddress).filter(Boolean));
-    const localMacs = new Set(localIdentity.macs.map(normalizeMac).filter(Boolean));
-    for (const device of devices) {
-      if (!device.id) continue;
-      const deviceAddresses = (device.addresses ?? []).map(normalizeAddress).filter(Boolean);
-      const deviceMac = normalizeMac(device.id);
-      if (
-        (deviceMac && localMacs.has(deviceMac)) ||
-        deviceAddresses.some((address) => localAddresses.has(address))
-      ) {
-        if (!this.loggedLocalAirplayIds.has(device.id)) {
-          this.loggedLocalAirplayIds.add(device.id);
-          this.log('info', `忽略本机 AirPlay 接收器: ${device.name || device.id}`);
-        }
-        filteredLocal += 1;
-        continue;
-      }
-      seen.add(device.id);
-      this.airplayTargets.set(device.id, {
-        kind: 'airplay',
-        targetId: device.id,
-        displayName: device.name || 'AirPlay',
-        model: device.model,
-        addresses: device.addresses,
-        needsPin: device.needsPin,
-        supportsAirplay2: device.supportsAirplay2,
-        supportsRaop: device.supportsRaop,
-      });
-    }
-    if (pruneMissing && devices.length > 0) {
-      for (const id of [...this.airplayTargets.keys()]) {
-        if (!seen.has(id)) this.airplayTargets.delete(id);
-      }
-    }
-    this.publish();
-    return { found: devices.length, accepted: seen.size, filteredLocal };
+    return this.airplayDriver.noteDevices(devices, options);
   }
-
-  private targetId: string | null = null;
-  private targetName = '';
 
   async refresh(): Promise<OutputTargetEntry[]> {
     if (this.refreshFlight) return this.refreshFlight;
@@ -825,7 +252,7 @@ export class OutputHost {
     }
     if (this.shuttingDown) return this.targets();
     if (this.wantsScan && this.deps.airplay?.available) {
-      this.startAirplayScan();
+      this.airplayDriver.startScan();
     } else if (
       this.wantsScan &&
       this.mode === 'local' &&
@@ -839,163 +266,26 @@ export class OutputHost {
       this.wantsScan &&
       this.mode === 'local' &&
       !this.deps.native &&
-      this.dlnaTargets.size === 0
+      this.dlnaDriver.targetCount === 0
     ) {
       this.diagnostics = 'DLNA 模块尚未构建';
     }
     if (this.wantsScan && this.deps.xiaomi?.available) {
-      await this.refreshXiaomiDevices();
-    } else if (!this.deps.xiaomiAuthStatus?.()?.loggedIn && this.xiaomiTargets.size > 0) {
-      this.xiaomiTargets.clear();
+      await this.xiaomiDriver.refreshDevices();
+    } else if (!this.deps.xiaomiAuthStatus?.()?.loggedIn && this.xiaomiDriver.targetCount > 0) {
+      this.xiaomiDriver.clearTargets();
     }
     this.publish();
     return this.targets();
   }
 
-  private startAirplayScan(): void {
-    if (!this.wantsScan) return;
-    if (this.airplayConnecting) return;
-    if (this.airplayScanFlight || !this.deps.airplay?.available) return;
-    this.diagnostics = '正在搜索投放设备...';
-    this.publish();
-    const token = ++this.airplayScanToken;
-    const flight = this.scanAirplayDevices(token);
-    this.airplayScanFlight = flight;
-    void flight.finally(() => {
-      if (this.shuttingDown || this.airplayScanFlight !== flight) return;
-      this.airplayScanFlight = null;
-      // `scanAirplayDevices` 的最后一次 publish 发生在 flight 清空之前，
-      // 那次 payload 里 `searching` 仍是 true。renderer 只认 publish 出来的值，
-      // 不看 getter，所以必须在这里补一次，否则刷新按钮会永远转圈。
-      this.publish();
-      if (this.airplayRescanRequested) {
-        this.airplayRescanRequested = false;
-        if (this.wantsScan && this.browsing) this.startAirplayScan();
-      }
-    });
-  }
-
-  private isCurrentAirplayScan(token: number): boolean {
-    return this.wantsScan && this.airplayScanToken === token && !this.airplayConnecting;
-  }
-
-  private async scanAirplayDevices(token: number): Promise<void> {
-    try {
-      const backend = this.deps.airplay?.discoveryBackend?.() || 'unknown';
-      if (backend !== this.loggedAirplayDiscoveryBackend) {
-        this.loggedAirplayDiscoveryBackend = backend;
-        this.log('info', `AirPlay 发现后端: ${backend}`);
-      }
-      const discovered = new Map<string, AirplayDeviceInfo>();
-      const mergeDiscoveredDevice = (device: AirplayDeviceInfo) => {
-        if (!this.isCurrentAirplayScan(token)) return;
-        if (!device.id) return;
-        discovered.set(device.id, device);
-        const stats = this.noteAirplayDevices([...discovered.values()], {
-          pruneMissing: false,
-        });
-        if (stats.accepted > 0) {
-          this.diagnostics = `已发现 ${stats.accepted} 台 AirPlay 设备，仍在搜索...`;
-          this.publish();
-        }
-      };
-      const devices = this.deps.airplay!.discoverEach
-        ? await this.deps.airplay!.discoverEach(5000, mergeDiscoveredDevice)
-        : await this.deps.airplay!.discover(5000);
-      if (!this.isCurrentAirplayScan(token)) return;
-      const stats = this.noteAirplayDevices(devices);
-      const visibleDevices = devices
-        .map((device) => this.airplayTargets.get(device.id))
-        .filter((target): target is AirplayTarget => Boolean(target));
-      this.log(
-        'info',
-        `AirPlay 发现完成: visible=${stats.accepted}/${stats.found}, hiddenLocal=${stats.filteredLocal}, devices=${visibleDevices.map(formatAirplayTarget).join(' | ') || '-'}`,
-      );
-      if (stats.found === 0) {
-        this.deps.runAirplayDiagnostics?.();
-      }
-      if (stats.accepted > 0) {
-        this.diagnostics = `已发现 ${stats.accepted} 台 AirPlay 设备`;
-      } else if (stats.found > 0 && stats.filteredLocal === stats.found) {
-        this.diagnostics = `仅发现本机 AirPlay，已隐藏`;
-      } else if (stats.found === 0 && this.dlnaTargets.size === 0) {
-        // 描述读取失败时优先说明真实原因，否则用户只会看到「没有找到设备」。
-        this.diagnostics =
-          this.dlnaFailureDiagnostics() ||
-          '未发现 AirPlay / DLNA 设备，请确认设备在同一局域网且 AirPlay 接收器已允许当前网络访问';
-      } else if (stats.found === 0) {
-        this.diagnostics = '未发现 AirPlay 设备，请确认设备在同一局域网且 AirPlay 接收器已开启';
-      }
-      this.publish();
-    } catch (error) {
-      if (!this.isCurrentAirplayScan(token)) return;
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.includes('命令超时')) {
-        this.diagnostics = 'AirPlay 搜索仍在后台进行，可稍后刷新';
-        this.log('info', `AirPlay 发现未在本轮刷新内完成: ${message}`);
-      } else {
-        this.diagnostics = `AirPlay 发现失败: ${message}`;
-        this.log('warn', this.diagnostics);
-      }
-      this.publish();
-    }
-  }
-
   targets(): OutputTargetEntry[] {
-    const dlna: OutputTargetEntry[] = [...this.dlnaTargets.values()].map((target) => ({
-      targetId: target.targetId,
-      protocol: 'dlna',
-      displayName: target.displayName,
-      location: target.location,
-      manufacturer: target.manufacturer,
-      manufacturerUrl: target.manufacturerUrl,
-      modelName: target.modelName,
-      modelDescription: target.modelDescription,
-      modelNumber: target.modelNumber,
-      modelUrl: target.modelUrl,
-      serialNumber: target.serialNumber,
-      udn: target.udn,
-      upc: target.upc,
-      presentationUrl: target.presentationUrl,
-      note: dlnaTargetNote(target),
-      lastSeenAt: this.now(),
-      connection: {
-        connected: this.mode === 'dlna' && this.targetId === target.targetId && this.link === 'up',
-        available: true,
-      },
-    }));
-    const airplay: OutputTargetEntry[] = [...this.airplayTargets.values()].map((target) => ({
-      targetId: target.targetId,
-      protocol: 'airplay',
-      displayName: target.displayName,
-      addresses: target.addresses,
-      modelName: target.model,
-      paired: !target.needsPin,
-      note: airplayTargetNote(target),
-      lastSeenAt: this.now(),
-      connection: {
-        connected:
-          this.mode === 'airplay' && this.targetId === target.targetId && this.link === 'up',
-        available: true,
-      },
-    }));
-    const xiaomi: OutputTargetEntry[] = [...this.xiaomiTargets.values()].map((target) => ({
-      targetId: target.targetId,
-      protocol: 'xiaomi',
-      displayName: target.displayName,
-      manufacturer: '小米',
-      modelName: target.hardware || target.model || undefined,
-      hardware: target.hardware || undefined,
-      modelDescription: target.model || undefined,
-      note: xiaomiTargetNote(target),
-      lastSeenAt: this.now(),
-      connection: {
-        connected:
-          this.mode === 'xiaomi' && this.targetId === target.targetId && this.link === 'up',
-        available: true,
-      },
-    }));
-    return [...this.localDevices, ...dlna, ...airplay, ...xiaomi];
+    return [
+      ...this.localDevices,
+      ...this.dlnaDriver.targetEntries(),
+      ...this.airplayDriver.targetEntries(),
+      ...this.xiaomiDriver.targetEntries(),
+    ];
   }
 
   snapshot(): OutputSessionSnapshot {
@@ -1019,14 +309,14 @@ export class OutputHost {
       observedAt: this.now(),
       clockAccuracy: protocol === 'local' ? 'accurate' : 'approximate',
       durationSec: this.duration || null,
-      actualFormat: protocol === 'airplay' ? this.airplayFormat || null : null,
+      actualFormat: protocol === 'airplay' ? this.airplayDriver.format || null : null,
       volume: this.deviceVolume,
       capabilities: {
         pause: protocol !== 'local',
         seek:
-          protocol === 'xiaomi' && this.backend instanceof XiaomiBackend
-            ? this.backend.seekCapability
-            : protocol === 'dlna' || protocol === 'airplay' || protocol === 'xiaomi'
+          protocol === 'xiaomi'
+            ? this.xiaomiDriver.seekCapability
+            : protocol === 'dlna' || protocol === 'airplay'
               ? 'by-time'
               : 'none',
         volume: protocol !== 'local',
@@ -1044,7 +334,7 @@ export class OutputHost {
   }
 
   /** 连接和释放共享原生发送器，按请求顺序交接，失败不能阻塞后续切换。 */
-  private runRoute<T>(task: () => Promise<T>): Promise<T> {
+  runRoute<T>(task: () => Promise<T>): Promise<T> {
     const flight = this.routeTail.then(task);
     this.routeTail = flight.then(
       () => undefined,
@@ -1053,7 +343,7 @@ export class OutputHost {
     return flight;
   }
 
-  private canceledConnection(): { ok: false; error: string } {
+  canceledConnection(): { ok: false; error: string } {
     return { ok: false, error: '应用正在退出，连接已取消' };
   }
 
@@ -1084,593 +374,13 @@ export class OutputHost {
     }
     if (this.localPlaybackFlights > 0 || this.deps.local.multiSource?.())
       return { ok: false, error: '多路播放仅支持本地输出，请先停止多路播放' };
-    const dlna = this.dlnaTargets.get(targetId);
-    if (dlna) return this.connectDlna(dlna);
-    const airplay = this.airplayTargets.get(targetId);
-    if (airplay) return this.connectAirplay(airplay, pin);
-    const xiaomi = this.xiaomiTargets.get(targetId);
-    if (xiaomi) return this.connectXiaomi(xiaomi, initialMedia);
+    const dlna: DlnaTarget | undefined = this.dlnaDriver.getTarget(targetId);
+    if (dlna) return this.dlnaDriver.connect(dlna);
+    const airplay: AirplayTarget | undefined = this.airplayDriver.getTarget(targetId);
+    if (airplay) return this.airplayDriver.connect(airplay, pin);
+    const xiaomi: XiaomiTarget | undefined = this.xiaomiDriver.getTarget(targetId);
+    if (xiaomi) return this.xiaomiDriver.connect(xiaomi, initialMedia);
     return { ok: false, error: '设备不在当前发现结果里' };
-  }
-
-  private async connectDlna(target: DlnaTarget): Promise<{ ok: boolean; error?: string }> {
-    if (!this.deps.native) return { ok: false, error: 'DLNA 模块尚未构建' };
-    const allowed = hostOf(target.location);
-    if (!allowed) return { ok: false, error: '设备地址无效' };
-    let loaded: UpnpDeviceSnapshot;
-    try {
-      loaded = await this.deps.native.loadDevice(target.location);
-      this.log(
-        'info',
-        `DLNA 连接设备描述完成: name=${loaded.friendlyName || '-'}, type=${loaded.deviceType || '-'}, services=${loaded.services.length}`,
-      );
-    } catch (error) {
-      this.log(
-        'warn',
-        `DLNA 连接设备描述失败: ${formatDlnaTarget(target)}, error=${error instanceof Error ? error.message : String(error)}`,
-      );
-      return { ok: false, error: dlnaConnectErrorMessage(error, '读取设备描述失败') };
-    }
-    if (this.shuttingDown) return this.canceledConnection();
-    const av = findService(loaded.services, 'AVTransport');
-    const rc = findService(loaded.services, 'RenderingControl');
-    if (!av) return { ok: false, error: '设备没有 AVTransport，不能播放' };
-    let sink: string | null = null;
-    const cm = findService(loaded.services, 'ConnectionManager');
-    if (cm) {
-      try {
-        const info = await this.deps.native.action(
-          loaded.descriptionUrl,
-          cm.serviceId,
-          'GetProtocolInfo',
-          {},
-        );
-        sink = info.Sink ?? null;
-      } catch (error) {
-        this.log('warn', `GetProtocolInfo 失败，按未知能力继续: ${String(error)}`);
-      }
-    }
-    if (this.shuttingDown) return this.canceledConnection();
-    let volume: number | null = null;
-    if (rc) {
-      try {
-        const result = await this.deps.native.action(
-          loaded.descriptionUrl,
-          rc.serviceId,
-          'GetVolume',
-          {
-            InstanceID: '0',
-            Channel: 'Master',
-          },
-        );
-        const parsed = Number(result.CurrentVolume);
-        if (Number.isFinite(parsed)) volume = parsed;
-      } catch (error) {
-        this.log('warn', `读取设备音量失败: ${String(error)}`);
-      }
-    }
-    if (this.shuttingDown) return this.canceledConnection();
-    await this.stopRemote(false);
-    if (this.shuttingDown) return this.canceledConnection();
-    const localState = this.deps.local.getState();
-    const handoffUrl = String(localState?.path ?? '').trim();
-    const handoffPosition =
-      Number.isFinite(localState?.timePos) && (localState?.timePos ?? 0) > 0
-        ? Number(localState?.timePos)
-        : 0;
-    const handoffWasPlaying = Boolean(localState?.playing) && !localState?.paused;
-    this.savedLocalVolume = localState?.volume ?? this.savedLocalVolume;
-    try {
-      await this.deps.local.pause();
-    } catch (error) {
-      this.log('warn', `暂停本机失败: ${String(error)}`);
-    }
-    if (this.shuttingDown) return this.canceledConnection();
-    this.routeEpoch += 1;
-    this.sessionToken += 1;
-    this.mode = 'dlna';
-    this.link = 'up';
-    this.targetId = target.targetId;
-    this.targetName = pickDlnaDisplayName(
-      { name: loaded.friendlyName, server: target.server },
-      target.displayName,
-    );
-    this.device = loaded;
-    this.sinkInfo = sink;
-    this.deviceVolume = volume;
-    this.volumeGuardUntil = this.now() + VOLUME_GUARD_MS;
-    this.playing = false;
-    this.takenOver = false;
-    this.offlineStreak = 0;
-    this.mediaSessionId = `dlna:${this.routeEpoch}`;
-    this.backendBus = new EventEmitter();
-    this.backend = new DlnaBackend({
-      descriptionUrl: loaded.descriptionUrl,
-      targetId: target.targetId,
-      displayName: this.targetName,
-      routeEpoch: this.routeEpoch,
-      trackGeneration: 1,
-      native: this.deps.native,
-      bus: this.backendBus,
-      now: this.now,
-      avTransportServiceId: av.serviceId,
-      renderingControlServiceId: rc?.serviceId,
-    });
-    const token = this.sessionToken;
-    this.backendBus.on('playback-ended', (payload) => {
-      if (token !== this.sessionToken || this.link !== 'up') return;
-      this.playing = false;
-      this.emitPlayer('state-change', this.statePayload());
-      this.emitPlayer('playback-end', 'eof', {
-        trackSeq: this.playerEventTrackSeq(payload?.trackGeneration),
-        generation: this.routeEpoch,
-      });
-    });
-    this.backendBus.on('taken-over', () => {
-      if (token !== this.sessionToken) return;
-      this.takenOver = true;
-      this.diagnostics = '设备已被其他控制端接管，已停止自动推进';
-      this.publish();
-    });
-    this.dlnaTargets.set(target.targetId, {
-      ...target,
-      displayName: this.targetName,
-      manufacturer: loaded.manufacturer || target.manufacturer,
-      manufacturerUrl: loaded.manufacturerUrl || target.manufacturerUrl,
-      modelName: loaded.modelName || target.modelName,
-      modelDescription: loaded.modelDescription || target.modelDescription,
-      modelNumber: loaded.modelNumber || target.modelNumber,
-      modelUrl: loaded.modelUrl || target.modelUrl,
-      serialNumber: loaded.serialNumber || target.serialNumber,
-      udn: loaded.udn || target.udn,
-      upc: loaded.upc || target.upc,
-      presentationUrl: loaded.presentationUrl || target.presentationUrl,
-    });
-    this.diagnostics =
-      volume == null ? '已连接，未能读取设备音量' : '已连接。本机音效不会作用在 DLNA 原曲上';
-    await this.startObserve(loaded, av.eventSubUrl, allowed, token);
-    if (this.shuttingDown) return this.canceledConnection();
-    if (handoffUrl) {
-      const generation = this.commands.bump();
-      const handoffTrackSeq =
-        Number.isFinite(localState?.trackSeq) && (localState?.trackSeq ?? 0) > 0
-          ? Number(localState?.trackSeq)
-          : null;
-      try {
-        const handoff = await this.commands.run(async () => {
-          const loaded = await this.loadBody(
-            handoffUrl,
-            generation,
-            generation,
-            undefined,
-            handoffTrackSeq,
-          );
-          if (!loaded || this.shuttingDown || generation !== this.commands.current) return null;
-          if (handoffPosition > 0) await this.seekBody(handoffPosition, generation);
-          if (this.shuttingDown || generation !== this.commands.current) return null;
-          if (handoffWasPlaying && !this.takenOver) await this.playBody(generation);
-          return loaded;
-        });
-        if (this.shuttingDown) return this.canceledConnection();
-        this.diagnostics = handoff
-          ? handoffWasPlaying
-            ? '已连接并开始投放当前歌曲'
-            : '已连接，当前歌曲已发送到设备'
-          : '已连接';
-      } catch (error) {
-        if (this.shuttingDown) return this.canceledConnection();
-        if (generation !== this.commands.current) return { ok: true };
-        const message = error instanceof Error ? error.message : String(error);
-        this.log(
-          'warn',
-          `DLNA 接管当前音源失败: target=${this.targetName || this.targetId || '-'}, error=${message}`,
-        );
-        await this.stopRemote(false);
-        if (this.shuttingDown) return this.canceledConnection();
-        this.mode = 'local';
-        this.link = 'up';
-        this.targetId = null;
-        this.targetName = '';
-        this.sinkInfo = null;
-        this.deviceVolume = localState?.volume ?? this.deviceVolume;
-        this.diagnostics = `投放失败：${message}，已继续本机播放`;
-        try {
-          if (handoffPosition > 0) await this.deps.local.seek(handoffPosition);
-          if (!this.shuttingDown && handoffWasPlaying) await this.deps.local.play();
-        } catch (restoreError) {
-          this.log('warn', `恢复本机播放失败: ${String(restoreError)}`);
-        }
-        this.publish();
-        this.emitPlayer('state-change', this.statePayload());
-        return { ok: false, error: message };
-      }
-    } else {
-      this.log('info', `DLNA 已连接，但本机没有当前音源可接管: target=${this.targetName || '-'}`);
-    }
-    this.publish();
-    this.emitPlayer('state-change', this.statePayload());
-    return { ok: true };
-  }
-
-  private async connectXiaomi(
-    target: XiaomiTarget,
-    initialMedia?: OutputInitialMedia,
-  ): Promise<{ ok: boolean; error?: string }> {
-    const control = this.deps.xiaomi;
-    if (!control?.available || !this.deps.media) {
-      return { ok: false, error: '小米音箱投放尚未就绪（原生模块或媒体中转不可用）' };
-    }
-    if (this.deps.xiaomiAuthStatus && !this.deps.xiaomiAuthStatus()?.loggedIn) {
-      return { ok: false, error: '请先登录小米账号' };
-    }
-
-    let volume: number | null = null;
-    let volumeTimer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const status = await Promise.race([
-        control.getPlayStatus(target.targetId),
-        new Promise<null>((resolve) => {
-          volumeTimer = setTimeout(() => resolve(null), 4_000);
-          volumeTimer.unref?.();
-        }),
-      ]);
-      if (status && status.volume != null && Number.isFinite(status.volume)) {
-        volume = clampVolume(status.volume);
-      }
-    } catch {
-      // 首次连接读不到音量时用本机音量兜底。
-    } finally {
-      if (volumeTimer) clearTimeout(volumeTimer);
-    }
-
-    await this.stopRemote(false);
-    if (this.shuttingDown) return this.canceledConnection();
-    const localState = this.deps.local.getState();
-    let handoffUrl = String(initialMedia?.url ?? localState?.path ?? '').trim();
-    const noFlacHardware = isXiaomiNoFlacHardware(target.hardware || target.model);
-    const unsupportedHandoffFormat = noFlacHardware
-      ? /\.(ogg|flac|mkv)(\?|$)/i.test(handoffUrl)
-      : /\.(ogg|mkv)(\?|$)/i.test(handoffUrl);
-    if (!initialMedia?.url && unsupportedHandoffFormat) {
-      // 本机音源为音箱不支持的容器且直链预解析未拿到：宁可暂不交接，也不推给音箱反复播报失败。
-      // 非白名单机型支持本地 FLAC 中转，因此只拦截所有小米机型都不支持的 OGG/MKV。
-      this.log(
-        'warn',
-        noFlacHardware
-          ? '小米音箱交接跳过非 MP3 本机音源，请重新播放歌曲以 MP3 投放'
-          : '小米音箱交接跳过 OGG/MKV 本机音源，请重新播放歌曲解析为 MP3/FLAC 后再投放',
-      );
-      handoffUrl = '';
-    }
-    const handoffPosition =
-      Number.isFinite(localState?.timePos) && (localState?.timePos ?? 0) > 0
-        ? Number(localState?.timePos)
-        : 0;
-    const handoffWasPlaying = Boolean(localState?.playing) && !localState?.paused;
-    if (
-      (this.trackMeta.durationMs == null || this.trackMeta.durationMs <= 0) &&
-      Number.isFinite(localState?.duration) &&
-      (localState?.duration ?? 0) > 0
-    ) {
-      // trackMeta 异步到达前先借用本机播放器时长，保证接管时的偏移 seek 可计算。
-      this.trackMeta = { ...this.trackMeta, durationMs: Number(localState?.duration) * 1000 };
-    }
-    this.savedLocalVolume = localState?.volume ?? this.savedLocalVolume;
-    try {
-      await this.deps.local.pause();
-    } catch (error) {
-      this.log('warn', `暂停本机失败: ${String(error)}`);
-    }
-    if (this.shuttingDown) return this.canceledConnection();
-
-    this.routeEpoch += 1;
-    this.sessionToken += 1;
-    this.mode = 'xiaomi';
-    this.link = 'up';
-    this.targetId = target.targetId;
-    this.targetName = target.displayName || '小米音箱';
-    this.device = null;
-    this.sinkInfo = null;
-    this.deviceVolume = volume ?? clampVolume(localState?.volume ?? DEFAULT_PLAYER_VOLUME);
-    this.volumeGuardUntil = this.now() + VOLUME_GUARD_MS;
-    this.playing = false;
-    this.takenOver = false;
-    this.offlineStreak = 0;
-    this.activeToken = null;
-    this.mediaSessionId = `xiaomi:${this.routeEpoch}`;
-    this.backendBus = new EventEmitter();
-    this.backend = new XiaomiBackend({
-      targetId: target.targetId,
-      hardware: target.hardware || target.model,
-      displayName: this.targetName,
-      routeEpoch: this.routeEpoch,
-      trackGeneration: 1,
-      control,
-      media: this.deps.media,
-      mediaSessionId: this.mediaSessionId,
-      bus: this.backendBus,
-      now: this.now,
-      allowLoopbackRelay: this.deps.allowLoopbackRelay,
-      log: (level, message) => this.log(level, message),
-      getDeliveryMode: () => this.deps.xiaomiDeliveryMode?.() ?? 'auto',
-      onPlaybackError: (message) => {
-        if (this.mode !== 'xiaomi') return;
-        this.diagnostics = message;
-        this.emitPlayer('error', { code: 'output-xiaomi-play-failed', message });
-        this.publish();
-      },
-      onActiveTokenChange: (token) => {
-        if (this.mode === 'xiaomi') this.activeToken = token;
-      },
-    });
-    const token = this.sessionToken;
-    this.backendBus.on('playback-ended', (payload: { trackGeneration?: number }) => {
-      if (token !== this.sessionToken || this.link !== 'up') return;
-      this.playing = false;
-      this.emitPlayer('state-change', this.statePayload());
-      this.emitPlayer('playback-end', 'eof', {
-        trackSeq: this.playerEventTrackSeq(payload?.trackGeneration),
-        generation: this.routeEpoch,
-      });
-    });
-    this.stopTimers();
-    this.pollTimer = this.schedule(() => {
-      void this.pollOnce();
-    }, 2000);
-    // 云端状态轮询 2 秒一次不足以驱动 UI 自然进度：用本地插值定时器按音箱锚点/墙钟高频补发 time-update。
-    this.positionTimer = this.schedule(() => this.tickXiaomiPosition(), 270);
-    this.lastXiaomiPublishedSeek = '';
-    this.lastXiaomiPublishedRelayed = undefined;
-    this.diagnostics = this.xiaomiDeliveryDiagnosticsText();
-
-    if (handoffUrl) {
-      if (initialMedia?.mime || initialMedia?.durationMs) {
-        this.trackMeta = {
-          ...this.trackMeta,
-          mime: initialMedia.mime ?? this.trackMeta.mime,
-          durationMs: initialMedia.durationMs ?? this.trackMeta.durationMs,
-        };
-      }
-      const generation = this.commands.bump();
-      const handoffTrackSeq =
-        Number.isFinite(localState?.trackSeq) && (localState?.trackSeq ?? 0) > 0
-          ? Number(localState?.trackSeq)
-          : null;
-      try {
-        const handoff = await this.commands.run(async () => {
-          // 交接位置直接作为字节偏移起点下发，只推一次流，避免先起播再立刻 seek 重推两条流。
-          const loaded = await this.loadBody(
-            handoffUrl,
-            generation,
-            generation,
-            undefined,
-            handoffTrackSeq,
-            handoffPosition > 0.5 ? handoffPosition : undefined,
-          );
-          if (!loaded || this.shuttingDown || generation !== this.commands.current) return null;
-          if (this.shuttingDown || generation !== this.commands.current) return null;
-          if (handoffWasPlaying && !this.takenOver) {
-            await this.playBody(generation);
-          } else if (!handoffWasPlaying && !this.takenOver) {
-            // 本机原本暂停：音箱收到 playUrl 会自动起播，立即下发暂停让曲目在音箱端待命而不出声。
-            await this.pauseBody(generation);
-          }
-          return loaded;
-        });
-        if (this.shuttingDown) return this.canceledConnection();
-        this.diagnostics = handoff
-          ? handoffWasPlaying
-            ? `已连接并开始投放当前歌曲（${this.xiaomiDeliveryLabel()}）`
-            : `已连接，当前歌曲已发送至音箱并保持暂停待命（${this.xiaomiDeliveryLabel()}）`
-          : this.xiaomiDeliveryDiagnosticsText();
-      } catch (error) {
-        if (this.shuttingDown) return this.canceledConnection();
-        if (generation !== this.commands.current) return { ok: true };
-        const message = error instanceof Error ? error.message : String(error);
-        this.log(
-          'warn',
-          `小米音箱接管当前音源失败: target=${this.targetName || '-'}, error=${message}`,
-        );
-        await this.stopRemote(false);
-        if (this.shuttingDown) return this.canceledConnection();
-        this.mode = 'local';
-        this.link = 'up';
-        this.targetId = null;
-        this.targetName = '';
-        this.deviceVolume = localState?.volume ?? this.deviceVolume;
-        this.diagnostics = `投放失败：${message}，已继续本机播放`;
-        try {
-          if (handoffPosition > 0) await this.deps.local.seek(handoffPosition);
-          if (!this.shuttingDown && handoffWasPlaying) await this.deps.local.play();
-        } catch (restoreError) {
-          this.log('warn', `恢复本机播放失败: ${String(restoreError)}`);
-        }
-        this.publish();
-        this.emitPlayer('state-change', this.statePayload());
-        return { ok: false, error: message };
-      }
-    } else {
-      this.log('info', `小米音箱已连接，当前本机无音源可接管: target=${this.targetName}`);
-    }
-    this.publish();
-    this.emitPlayer('state-change', this.statePayload());
-    return { ok: true };
-  }
-
-  private xiaomiDeliveryLabel(): string {
-    if (this.backend instanceof XiaomiBackend) {
-      return this.backend.deliveryKind === 'direct' ? '公网直链' : '局域网中转';
-    }
-    const mode = this.deps.xiaomiDeliveryMode?.() ?? 'auto';
-    return mode === 'direct' ? '公网直链' : mode === 'relay' ? '局域网中转' : '自动投递';
-  }
-
-  private xiaomiDeliveryDiagnosticsText(): string {
-    const mode = this.deps.xiaomiDeliveryMode?.() ?? 'auto';
-    const kind = this.backend instanceof XiaomiBackend ? this.backend.deliveryKind : null;
-    let deliveryText: string;
-    if (kind === 'direct') {
-      deliveryText = '当前音源经公网直链发送（同局域网与异地均可直达，直链模式不支持进度拖动）';
-    } else if (kind === 'relay') {
-      deliveryText = '当前音源经本机局域网中转发送（需音箱与电脑在同一局域网）';
-    } else if (mode === 'direct') {
-      deliveryText = '当前设置为公网直链模式（音源将按公网直链发送）';
-    } else if (mode === 'relay') {
-      deliveryText = '当前设置为局域网中转模式（音源将经本机局域网中转发送）';
-    } else {
-      deliveryText = '公网音源优先公网直链发送，本地或受限音源经本机局域网中转发送';
-    }
-    return `已连接小米音箱。${deliveryText}，本机音效不会作用在投放音频上`;
-  }
-
-  private async connectAirplay(
-    target: AirplayTarget,
-    pin?: string,
-  ): Promise<{ ok: boolean; error?: string }> {
-    const airplay = this.deps.airplay;
-    if (!airplay?.available) {
-      return { ok: false, error: 'AirPlay 发送模块尚未构建，不能把发现或 SETUP 当成正在播放' };
-    }
-    if (target.needsPin && !pin) return { ok: false, error: 'pin-required' };
-    const localVolume = this.deps.local.getState()?.volume;
-    const initialVolume = clampVolume(
-      typeof localVolume === 'number' && Number.isFinite(localVolume)
-        ? localVolume
-        : (this.savedLocalVolume ?? DEFAULT_PLAYER_VOLUME),
-    );
-    await this.stopRemote(false);
-    if (this.shuttingDown) return this.canceledConnection();
-    const startedAt = this.now();
-    const protocol =
-      target.supportsRaop && target.supportsAirplay2 === false ? 'AirPlay 1/RAOP' : 'AirPlay 2';
-    const backend = airplay.discoveryBackend?.() || 'unknown';
-    this.log(
-      'info',
-      `AirPlay 连接开始: ${formatAirplayTarget(target)}, protocol=${protocol}, backend=${backend}, pin=${pin ? 'yes' : 'no'}`,
-    );
-    this.airplayConnecting = true;
-    this.airplayScanToken += 1;
-    let elapsedTimer: NodeJS.Timeout | null = null;
-    elapsedTimer = setInterval(() => {
-      const elapsedMs = Math.max(0, this.now() - startedAt);
-      let status = '';
-      try {
-        const current = airplay.status();
-        const phase = current.error || (current.connected ? 'connected' : '等待 native CONNECT');
-        status = `, nativeConnected=${current.connected}, nativePhase=${phase}`;
-      } catch (error) {
-        status = `, statusError=${error instanceof Error ? error.message : String(error)}`;
-      }
-      this.log(
-        'info',
-        `AirPlay 连接仍在进行: ${target.displayName} (${target.targetId}), elapsed=${Math.round(elapsedMs / 1000)}s${status}`,
-      );
-    }, 5000);
-    elapsedTimer.unref?.();
-    let result: { ok: boolean; error?: string; format?: string; pcmPort?: number };
-    try {
-      result = await airplay.connect(target.targetId, pin, initialVolume);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const elapsedMs = Math.max(0, this.now() - startedAt);
-      this.log(
-        'warn',
-        `AirPlay 连接异常: ${formatAirplayTarget(target)}, elapsed=${Math.round(elapsedMs / 1000)}s, error=${message}`,
-      );
-      return { ok: false, error: message };
-    } finally {
-      if (elapsedTimer) clearInterval(elapsedTimer);
-      this.airplayConnecting = false;
-    }
-    if (this.shuttingDown) {
-      if (result.ok) await airplay.disconnect().catch(() => undefined);
-      return this.canceledConnection();
-    }
-    if (!result.ok) {
-      const message = airplayConnectErrorMessage(result.error);
-      const elapsedMs = Math.max(0, this.now() - startedAt);
-      this.log(
-        'warn',
-        `AirPlay 连接失败: ${formatAirplayTarget(target)}, elapsed=${Math.round(elapsedMs / 1000)}s, error=${message}`,
-      );
-      return result;
-    }
-    const port = result.pcmPort ?? 0;
-    if (!this.deps.local.setAirplayTap || !port) {
-      await airplay.disconnect().catch(() => undefined);
-      return {
-        ok: false,
-        error: '本机播放器还没有 AirPlay 音频出口，需要重新构建 echo-audio-player 后才能发送',
-      };
-    }
-    try {
-      await this.deps.local.setAirplayTap(port, true);
-      if (!this.shuttingDown) await this.deps.local.setAirplayEpoch?.(1);
-    } catch (error) {
-      await this.deps.local.setAirplayTap(0, false).catch(() => undefined);
-      await airplay.disconnect().catch(() => undefined);
-      return { ok: false, error: error instanceof Error ? error.message : '无法接上本机音频出口' };
-    }
-    if (this.shuttingDown) {
-      await this.deps.local.setAirplayTap(0, false).catch(() => undefined);
-      await airplay.disconnect().catch(() => undefined);
-      return this.canceledConnection();
-    }
-    this.log(
-      'info',
-      `AirPlay 连接成功: ${formatAirplayTarget(target)}, pcmPort=${port}, format=${result.format || 'unknown'}, elapsed=${Math.round((this.now() - startedAt) / 1000)}s`,
-    );
-    this.routeEpoch += 1;
-    this.mode = 'airplay';
-    this.link = 'up';
-    this.targetId = target.targetId;
-    this.targetName = target.displayName;
-    this.airplayFormat = result.format || 'ALAC 44100Hz 16-bit stereo; input i16';
-    this.airplayPaused = false;
-    this.savedLocalVolume = this.deps.local.getState()?.volume ?? this.savedLocalVolume;
-    this.volumes.set(target.targetId, initialVolume);
-    this.deviceVolume = initialVolume;
-    this.diagnostics =
-      'AirPlay 发送已连接。传输是 16-bit，不会保留 24-bit 源；歌词延迟只按发送缓冲估算';
-    this.startAirplayWatch(this.sessionToken + 1);
-    this.sessionToken += 1;
-    this.scheduleAirplayTapStats('连接后 2s', 2000);
-    this.publish();
-    return { ok: true };
-  }
-
-  private scheduleAirplayTapStats(label: string, delayMs: number): void {
-    const token = this.sessionToken;
-    let timer: { cancel(): void } | null = null;
-    timer = this.schedule(() => {
-      timer?.cancel();
-      if (timer) this.tapStatsTimers.delete(timer);
-      timer = null;
-      if (this.shuttingDown || token !== this.sessionToken || !this.airplayActive) return;
-      this.logAirplayTapStats(label);
-    }, delayMs);
-    this.tapStatsTimers.add(timer);
-  }
-
-  probeAirplayPlayback(label: string): void {
-    if (!this.airplayActive) return;
-    this.scheduleAirplayTapStats(`${label} 2s`, 2000);
-  }
-
-  private logAirplayTapStats(label: string): void {
-    const stats = this.deps.local.getAirplayTapStats?.();
-    const airplayStatus = this.deps.airplay?.status();
-    const feeder = airplayStatus
-      ? `, feeder=${airplayStatus.feederReceivedFrames ?? 0}/${airplayStatus.feederSentFrames ?? 0}, feederErrors=${airplayStatus.feederSendErrors ?? 0}`
-      : '';
-    if (!stats) {
-      this.log('info', `AirPlay 音频出口状态(${label}): 当前播放器模块没有 tap 统计${feeder}`);
-      return;
-    }
-    this.log(
-      'info',
-      `AirPlay 音频出口状态(${label}): enabled=${stats.enabled}, epoch=${stats.epoch}, queued=${stats.queuedFrames}/${stats.queuedBytes}B, written=${stats.writtenFrames}/${stats.writtenBytes}B, overruns=${stats.overruns}, writeErrors=${stats.writeErrors}${feeder}`,
-    );
   }
 
   activateLocal(reason: 'user' | 'switch' = 'user'): Promise<void> {
@@ -1723,9 +433,11 @@ export class OutputHost {
   load(url: string, requestId?: number, trackId?: number | null, startPositionSec?: number) {
     if (this.shuttingDown || !this.ownsTransport) return Promise.resolve(null);
     if (requestId != null && requestId !== this.commands.current) return Promise.resolve(null);
-    return this.commands.run((generation) =>
-      this.loadBody(url, generation, requestId, trackId, undefined, startPositionSec),
-    );
+    return this.commands.run((generation) => {
+      const driver = this.activeRemote;
+      if (!driver) return Promise.resolve(null);
+      return driver.loadBody(url, generation, requestId, trackId, undefined, startPositionSec);
+    });
   }
 
   async switchSource(
@@ -1735,12 +447,14 @@ export class OutputHost {
     if (this.shuttingDown || !this.ownsTransport) return null;
     this.commands.bump();
     return this.commands.run(async (generation) => {
+      const driver = this.activeRemote;
+      if (!driver) return null;
       const position = this.position;
       const wasPlaying = this.playing;
-      const loaded = await this.loadBody(url, generation, generation, trackId);
+      const loaded = await driver.loadBody(url, generation, generation, trackId);
       if (!loaded || generation !== this.commands.current) return null;
-      if (position > 0) await this.seekBody(position, generation);
-      if (wasPlaying && !this.takenOver) await this.playBody(generation);
+      if (position > 0) await driver.seekBody(position, generation);
+      if (wasPlaying && !this.takenOver) await driver.playBody(generation);
       return [position, loaded.duration, loaded.seq];
     });
   }
@@ -1748,40 +462,45 @@ export class OutputHost {
   play() {
     if (this.shuttingDown) return Promise.resolve();
     if (this.airplayActive) return this.resumeAirplay();
-    if (!this.ownsTransport) return Promise.resolve();
-    return this.commands.run((generation) => this.playBody(generation));
+    const driver = this.activeRemote;
+    if (!driver) return Promise.resolve();
+    return this.commands.run((generation) => driver.playBody(generation));
   }
 
   pause() {
     if (this.shuttingDown) return Promise.resolve();
     if (this.airplayActive) return this.pauseAirplay();
-    if (!this.ownsTransport) return Promise.resolve();
-    return this.commands.run((generation) => this.pauseBody(generation));
+    const driver = this.activeRemote;
+    if (!driver) return Promise.resolve();
+    return this.commands.run((generation) => driver.pauseBody(generation));
   }
 
   stop() {
     if (this.shuttingDown) return Promise.resolve();
     if (this.airplayActive) return this.stopAirplay();
-    if (!this.ownsTransport) return Promise.resolve();
-    return this.commands.run((generation) => this.stopBody(generation));
+    const driver = this.activeRemote;
+    if (!driver) return Promise.resolve();
+    return this.commands.run((generation) => driver.stopBody(generation));
   }
 
   seek(time: number) {
     if (this.shuttingDown) return Promise.resolve();
     if (this.airplayActive) return this.seekAirplay(time);
-    if (!this.ownsTransport) return Promise.resolve();
+    const driver = this.activeRemote;
+    if (!driver) return Promise.resolve();
     // 不支持进度跳转的输出（如小米公网直链）在主进程兜底安全忽略，不抛错刷 IPC error 日志。
-    if (this.backend instanceof XiaomiBackend && this.backend.seekCapability === 'none') {
+    if (driver.seekDisabled) {
       return Promise.resolve();
     }
-    return this.commands.run((generation) => this.seekBody(time, generation));
+    return this.commands.run((generation) => driver.seekBody(time, generation));
   }
 
   setVolume(volume: number) {
     if (this.shuttingDown) return Promise.resolve();
     if (this.airplayActive) return this.setAirplayVolume(volume);
-    if (!this.ownsTransport) return Promise.resolve();
-    return this.commands.run((generation) => this.volumeBody(volume, generation));
+    const driver = this.activeRemote;
+    if (!driver) return Promise.resolve();
+    return this.commands.run((generation) => driver.volumeBody(volume, generation));
   }
 
   async getState() {
@@ -1790,69 +509,35 @@ export class OutputHost {
   }
 
   airplayDelaySec(): number {
-    if (!this.airplayActive) return 0;
-    return Math.max(0, this.deps.airplay?.status().delaySec ?? 0);
+    return this.airplayDriver.delaySec();
   }
 
   async prepareAirplayTrack(): Promise<void> {
-    if (this.shuttingDown || !this.airplayActive) return;
-    const token = this.sessionToken;
-    const epoch = await this.requireAirplay().flushTrack();
-    if (this.shuttingDown || token !== this.sessionToken) return;
-    await this.deps.local.setAirplayEpoch?.(epoch);
+    return this.airplayDriver.prepareTrack();
   }
 
   async resumeAirplay(): Promise<void> {
-    const token = this.sessionToken;
-    if (!this.airplayPaused) return;
-    try {
-      await this.requireAirplay().resume();
-      if (this.shuttingDown || token !== this.sessionToken) return;
-      this.airplayPaused = false;
-    } catch (error) {
-      await this.loseAirplay(`resume-failed: ${String(error)}`, token);
-      throw error;
-    }
+    return this.airplayDriver.resume();
   }
 
   async pauseAirplay(): Promise<void> {
-    const token = this.sessionToken;
-    try {
-      await this.requireAirplay().pause();
-      if (this.shuttingDown || token !== this.sessionToken) return;
-      this.airplayPaused = true;
-    } catch (error) {
-      this.log('warn', `AirPlay 连接已断开，暂停命令已忽略: ${String(error)}`);
-      await this.loseAirplay(`pause-failed: ${String(error)}`, token);
-    }
+    return this.airplayDriver.pause();
   }
 
   async stopAirplay(): Promise<void> {
-    const token = this.sessionToken;
-    try {
-      await this.requireAirplay().stop();
-      if (this.shuttingDown || token !== this.sessionToken) return;
-      this.airplayPaused = true;
-    } catch (error) {
-      this.log('warn', `AirPlay 连接已断开，停止命令已忽略: ${String(error)}`);
-      await this.loseAirplay(`stop-failed: ${String(error)}`, token);
-    }
+    return this.airplayDriver.stop();
   }
 
   async seekAirplay(seconds: number): Promise<void> {
-    const token = this.sessionToken;
-    const epoch = await this.requireAirplay().seek(seconds);
-    if (this.shuttingDown || token !== this.sessionToken) return;
-    await this.deps.local.setAirplayEpoch?.(epoch);
+    return this.airplayDriver.seek(seconds);
   }
 
   async setAirplayVolume(volume: number): Promise<void> {
-    const token = this.sessionToken;
-    const clamped = clampVolume(volume);
-    await this.requireAirplay().setVolume(clamped);
-    if (this.shuttingDown || token !== this.sessionToken) return;
-    if (this.targetId) this.volumes.set(this.targetId, clamped);
-    this.deviceVolume = clamped;
+    return this.airplayDriver.setVolume(volume);
+  }
+
+  probeAirplayPlayback(label: string): void {
+    this.airplayDriver.probePlayback(label);
   }
 
   sessionView() {
@@ -1867,44 +552,18 @@ export class OutputHost {
 
   /** GENA 通知。旧会话的回调在替换 backend 后自然落到新门上会被拒绝。 */
   ingestLastChange(xml: string): void {
-    const backend = this.backend;
-    if (!(backend instanceof DlnaBackend) || this.mode !== 'dlna' || this.link !== 'up' || !xml) {
-      return;
-    }
-    const token = this.sessionToken;
-    backend.handleLastChange(xml);
-    void backend.getState().then((state) => {
-      if (
-        this.shuttingDown ||
-        token !== this.sessionToken ||
-        backend !== this.backend ||
-        this.mode !== 'dlna' ||
-        this.link !== 'up'
-      )
-        return;
-      this.position = state.positionSec;
-      this.duration = state.durationSec ?? this.duration;
-      this.trackSeq = state.trackGeneration;
-      this.playing = state.state === 'playing';
-      if (this.trackSeq > 0) {
-        this.emitPlayer('time-update', {
-          time: this.position,
-          trackSeq: this.playerEventTrackSeq(),
-          generation: this.routeEpoch,
-        });
-      }
-    });
+    this.dlnaDriver.ingestLastChange(xml);
   }
 
   /** 退出时只停止远端，不恢复本机外放。 */
   shutdown(): Promise<void> {
     if (this.shutdownFlight) return this.shutdownFlight;
     this.shuttingDown = true;
-    this.airplayScanToken += 1;
+    this.airplayDriver.invalidateScan();
     this.sessionToken += 1;
     this.commands.bump();
     this.stopTimers();
-    this.disarmPendingCallback();
+    this.dlnaDriver.disarmPendingCallback();
     this.shutdownFlight = this.runRoute(async () => {
       await this.stopRemote(true);
       this.mode = 'local';
@@ -1922,465 +581,19 @@ export class OutputHost {
     this.publish();
   }
 
-  /** 测试和运行时共用的一次状态轮询。 */
+  /** 测试和运行时共用的一次状态轮询：按当前协议分发给对应驱动。 */
   async pollOnce(): Promise<void> {
     if (this.shuttingDown || this.link !== 'up') return;
     if (this.mode === 'xiaomi') {
-      await this.pollXiaomiOnce();
+      await this.xiaomiDriver.pollOnce();
       return;
     }
-    if (
-      this.mode !== 'dlna' ||
-      this.link !== 'up' ||
-      !this.backend ||
-      !this.device ||
-      !this.deps.native
-    ) {
-      return;
-    }
-    const token = this.sessionToken;
-    const backend = this.backend;
-    if (!(backend instanceof DlnaBackend)) return;
-    const device = this.device;
-    if (!device) return;
-    const av = findService(device.services, 'AVTransport');
-    if (!av) return;
-    try {
-      const transport = await this.deps.native.action(
-        device.descriptionUrl,
-        av.serviceId,
-        'GetTransportInfo',
-        { InstanceID: '0' },
-      );
-      if (this.shuttingDown || token !== this.sessionToken) return;
-      const position = await this.deps.native.action(
-        device.descriptionUrl,
-        av.serviceId,
-        'GetPositionInfo',
-        { InstanceID: '0' },
-      );
-      if (token !== this.sessionToken || this.link !== 'up') return;
-      this.offlineStreak = 0;
-      backend.observeTransport({
-        transportState: transport.CurrentTransportState,
-        positionSec: parseUpnpTime(position.RelTime),
-        durationSec: parseUpnpTime(position.TrackDuration),
-        trackUri: position.TrackURI ?? null,
-      });
-      const state = await backend.getState();
-      if (this.shuttingDown || token !== this.sessionToken || backend !== this.backend) return;
-      this.position = state.positionSec;
-      this.duration = state.durationSec ?? this.duration;
-      this.trackSeq = state.trackGeneration;
-      this.playing = state.state === 'playing';
-      this.logDlnaPollState(
-        transport.CurrentTransportState,
-        position.RelTime,
-        position.TrackDuration,
-        position.TrackURI,
-      );
-      if (this.trackSeq > 0) {
-        this.emitPlayer('time-update', {
-          time: this.position,
-          trackSeq: this.playerEventTrackSeq(),
-          generation: this.routeEpoch,
-        });
-      }
-    } catch (error) {
-      if (token !== this.sessionToken) return;
-      if (!isTransportOffline(error)) return;
-      this.offlineStreak += 1;
-      if (this.offlineStreak >= OFFLINE_LIMIT) await this.loseLink('device-offline');
+    if (this.mode === 'dlna') {
+      await this.dlnaDriver.pollOnce();
     }
   }
 
-  /**
-   * 纯本地位置补帧（270ms，穿过 PlayerEngine 250ms 节流阈值）：不发任何小米云请求，
-   * 直接用 backend.currentPositionSec() 的锚点+墙钟插值向播放器与歌词端发 time-update。
-   * 仅在确认播放中输出，暂停/切歌装载/断连时静默跳过，EOF 判定仍交给 2 秒云端轮询。
-   */
-  private tickXiaomiPosition(): void {
-    if (
-      this.shuttingDown ||
-      this.mode !== 'xiaomi' ||
-      this.link !== 'up' ||
-      !this.playing ||
-      !(this.backend instanceof XiaomiBackend) ||
-      this.trackSeq <= 0
-    ) {
-      return;
-    }
-    this.position = this.backend.currentPositionSec();
-    this.emitPlayer('time-update', {
-      time: this.position,
-      trackSeq: this.playerEventTrackSeq(),
-      generation: this.routeEpoch,
-    });
-  }
-
-  private async pollXiaomiOnce(): Promise<void> {
-    if (
-      this.shuttingDown ||
-      this.mode !== 'xiaomi' ||
-      this.link !== 'up' ||
-      !(this.backend instanceof XiaomiBackend) ||
-      !this.deps.xiaomi ||
-      !this.targetId
-    ) {
-      return;
-    }
-    if (this.xiaomiPollInFlight) return;
-    this.xiaomiPollInFlight = true;
-    const token = this.sessionToken;
-    const backend = this.backend;
-    const targetId = this.targetId;
-    try {
-      const sample = await this.deps.xiaomi.getPlayStatus(targetId);
-      if (
-        this.shuttingDown ||
-        token !== this.sessionToken ||
-        backend !== this.backend ||
-        this.mode !== 'xiaomi' ||
-        this.link !== 'up'
-      ) {
-        return;
-      }
-      this.offlineStreak = 0;
-      if (
-        sample.status !== this.lastXiaomiStatusCode ||
-        this.now() - this.lastXiaomiStatusLogAt > 30_000
-      ) {
-        this.lastXiaomiStatusCode = sample.status;
-        this.lastXiaomiStatusLogAt = this.now();
-        this.log(
-          'info',
-          `小米音箱状态回报: target=${this.targetName || '-'}, status=${sample.status}, position=${sample.positionSec.toFixed(1)}s, reported=${sample.positionReported}, duration=${sample.durationSec.toFixed(1)}s, volume=${sample.volume ?? '-'}`,
-        );
-      }
-      backend.observeStatus({
-        status: sample.status,
-        volume: sample.volume ?? null,
-        positionSec: sample.positionSec,
-        durationSec: sample.durationSec,
-        positionReported: sample.positionReported,
-      });
-      const state = await backend.getState();
-      if (
-        this.shuttingDown ||
-        token !== this.sessionToken ||
-        backend !== this.backend ||
-        this.link !== 'up'
-      ) {
-        return;
-      }
-      const wasPlaying = this.playing;
-      const volumeBefore = this.deviceVolume;
-      this.position = state.positionSec;
-      this.duration = state.durationSec ?? this.duration;
-      this.trackSeq = state.trackGeneration;
-      this.playing = state.state === 'playing';
-      this.activeToken = backend.activeToken;
-      if (sample.volume != null && this.now() >= this.volumeGuardUntil) {
-        this.deviceVolume = sample.volume;
-      }
-      if (this.trackSeq > 0) {
-        this.emitPlayer('time-update', {
-          time: this.position,
-          trackSeq: this.playerEventTrackSeq(),
-          generation: this.routeEpoch,
-        });
-      }
-      if (wasPlaying !== this.playing) {
-        this.emitPlayer('state-change', this.statePayload());
-      }
-      // 进度变化走 time-update；播放态、音量或 seek/relayed 能力变化时才重建 snapshot/targets 推送给 UI。
-      const capabilitiesChanged =
-        this.backend.seekCapability !== this.lastXiaomiPublishedSeek ||
-        Boolean(this.activeToken) !== this.lastXiaomiPublishedRelayed;
-      if (
-        wasPlaying !== this.playing ||
-        volumeBefore !== this.deviceVolume ||
-        capabilitiesChanged
-      ) {
-        this.publish();
-      }
-    } catch (error) {
-      if (token !== this.sessionToken || this.mode !== 'xiaomi') return;
-      this.offlineStreak += 1;
-      this.log(
-        'warn',
-        `小米音箱状态轮询失败 (${this.offlineStreak}/${OFFLINE_LIMIT}): ${error instanceof Error ? error.message : String(error)}`,
-      );
-      if (this.offlineStreak >= OFFLINE_LIMIT) {
-        await this.loseLink('device-offline');
-      }
-    } finally {
-      this.xiaomiPollInFlight = false;
-    }
-  }
-
-  private async loadBody(
-    url: string,
-    generation: number,
-    requestId?: number,
-    trackId?: number | null,
-    playerTrackSeqOverride?: number | null,
-    startPositionSec?: number,
-  ): Promise<{ seq: number; duration: number } | null> {
-    if (this.shuttingDown || generation !== this.commands.current) return null;
-    if (this.link !== 'up' || !this.backend) {
-      throw new Error('设备已断开，已暂停。请重连或切回本机');
-    }
-    if (requestId != null && requestId !== generation) return null;
-    const backend = this.backend;
-    let deliveryUrl: string | null = url;
-    if (this.mode === 'xiaomi') {
-      // 小米音箱后端在内部统一经局域网中转登记资源（支持字节偏移 seek），不重复走 host relay。
-      if (!(backend instanceof XiaomiBackend)) throw new Error('小米音箱后端尚未就绪');
-      await backend.setTrackMeta(this.trackMeta);
-      if (startPositionSec != null && startPositionSec > 0.5) {
-        backend.prepareStartPosition(startPositionSec);
-      }
-      backend.setSourceHint({ mime: this.trackMeta.mime ?? undefined, relayed: true });
-    } else {
-      const plan = decideMediaDelivery({
-        url,
-        headers: this.trackMeta.headers,
-        mime: this.trackMeta.mime,
-        sinkProtocolInfo: this.sinkInfo,
-      });
-      if (!plan.ok) throw new Error(plan.reason);
-      deliveryUrl =
-        plan.mode === 'direct' ? plan.url : await this.relay(plan.source, plan.mime, generation);
-      if (
-        !deliveryUrl ||
-        this.shuttingDown ||
-        generation !== this.commands.current ||
-        backend !== this.backend
-      )
-        return null;
-      this.takenOver = false;
-      await backend.setTrackMeta(this.trackMeta);
-      if (this.shuttingDown || generation !== this.commands.current || backend !== this.backend)
-        return null;
-      backend.setSourceHint({ mime: plan.mime, relayed: plan.mode === 'relay' });
-    }
-    const loaded =
-      trackId != null && trackId > 0
-        ? await backend.loadMkv(deliveryUrl, trackId)
-        : await backend.load(deliveryUrl);
-    if (!loaded || generation !== this.commands.current) {
-      await backend.stop().catch(() => undefined);
-      return null;
-    }
-    if (backend instanceof XiaomiBackend) this.activeToken = backend.activeToken;
-    this.originalUrl = url;
-    this.position = backend instanceof XiaomiBackend ? backend.currentPositionSec() : 0;
-    this.duration = loaded.duration;
-    this.trackSeq = loaded.seq;
-    this.playerTrackSeq =
-      playerTrackSeqOverride != null && playerTrackSeqOverride > 0
-        ? playerTrackSeqOverride
-        : loaded.seq;
-    this.playing = false;
-    this.sourceStale = false;
-    if (this.mode === 'xiaomi') {
-      // loadAt 会改变投递方式（公网直链 vs 中转），同步刷新诊断文案并立即发布最新 seek/relayed 能力，
-      // 避免空载连接后点播公网歌曲、直链/本地互切或改 deliveryMode 后渲染层能力长期滞后。
-      this.diagnostics = this.xiaomiDeliveryDiagnosticsText();
-    }
-    this.publish();
-    return loaded;
-  }
-
-  private async relay(
-    source: RelaySource,
-    mime: string | null,
-    generation: number,
-  ): Promise<string | null> {
-    const media = this.deps.media;
-    if (!media) throw new Error('媒体中转不可用');
-    if (!this.deps.allowLoopbackRelay && media.host === '127.0.0.1') {
-      throw new Error('没有可用的局域网地址，无法把音源中转给设备');
-    }
-    if (!media.port) await media.start(0);
-    if (this.shuttingDown || generation !== this.commands.current) return null;
-    if (this.activeToken) media.revokeToken(this.activeToken);
-    const registered = media.registerResource(
-      {
-        source,
-        mime,
-        length: null,
-        sessionId: this.mediaSessionId,
-        title: this.trackMeta.title,
-        artist: this.trackMeta.artist,
-        album: this.trackMeta.album,
-      },
-      this.mediaSessionId,
-    );
-    if (!registered) throw new Error('媒体中转没有启动');
-    this.activeToken = registered.token;
-    return registered.url;
-  }
-
-  private async playBody(generation: number): Promise<void> {
-    if (this.shuttingDown || generation !== this.commands.current) return;
-    if (this.link !== 'up' || !this.backend)
-      throw new Error('设备已断开，已暂停。请重连或切回本机');
-    if (this.takenOver) throw new Error('播放已被其他控制端接管');
-    const protocolLabel =
-      this.mode === 'xiaomi' ? '小米音箱' : this.mode === 'airplay' ? 'AirPlay' : 'DLNA';
-    if (!this.originalUrl && this.trackSeq <= 0) {
-      const message = '设备尚未加载音源，无法播放';
-      this.log(
-        'warn',
-        `${protocolLabel} 播放失败: target=${this.targetName || this.targetId || '-'}, ${message}`,
-      );
-      throw new Error(message);
-    }
-    try {
-      await this.backend.play();
-    } catch (error) {
-      this.log(
-        'warn',
-        `${protocolLabel} Play 失败: target=${this.targetName || this.targetId || '-'}, error=${error instanceof Error ? error.message : String(error)}`,
-      );
-      throw error;
-    }
-    if (generation !== this.commands.current) return;
-    this.playing = true;
-    this.offlineStreak = 0;
-    this.emitPlayer('state-change', this.statePayload());
-  }
-
-  private async pauseBody(generation: number): Promise<void> {
-    if (this.shuttingDown || generation !== this.commands.current) return;
-    if (!this.backend || this.link !== 'up') return;
-    await this.backend.pause();
-    if (generation !== this.commands.current) return;
-    this.playing = false;
-    this.emitPlayer('state-change', this.statePayload());
-  }
-
-  private async stopBody(generation: number): Promise<void> {
-    if (this.shuttingDown || generation !== this.commands.current) return;
-    if (!this.backend) return;
-    await this.backend.stop();
-    if (generation !== this.commands.current) return;
-    this.playing = false;
-    this.position = 0;
-    this.emitPlayer('state-change', this.statePayload());
-  }
-
-  private async seekBody(time: number, generation: number): Promise<void> {
-    if (this.shuttingDown || generation !== this.commands.current) return;
-    if (this.link !== 'up' || !this.backend)
-      throw new Error('设备已断开，已暂停。请重连或切回本机');
-    const protocolLabel =
-      this.mode === 'xiaomi' ? '小米音箱' : this.mode === 'airplay' ? 'AirPlay' : 'DLNA';
-    try {
-      await this.backend.seek(time);
-    } catch (error) {
-      this.log(
-        'warn',
-        `${protocolLabel} Seek 失败: target=${this.targetName || this.targetId || '-'}, time=${time}, error=${error instanceof Error ? error.message : String(error)}`,
-      );
-      throw error;
-    }
-    if (generation !== this.commands.current) return;
-    this.position = time;
-    this.emitPlayer('seeked', time);
-    this.emitPlayer('time-update', {
-      time,
-      trackSeq: this.playerEventTrackSeq(),
-      generation: this.routeEpoch,
-    });
-  }
-
-  private async volumeBody(volume: number, generation: number): Promise<void> {
-    if (this.shuttingDown || generation !== this.commands.current) return;
-    if (!this.backend || this.link !== 'up') return;
-    const clamped = clampVolume(volume);
-    if (
-      this.now() < this.volumeGuardUntil &&
-      this.savedLocalVolume != null &&
-      this.deviceVolume != null &&
-      clamped === Math.round(this.savedLocalVolume) &&
-      clamped !== Math.round(this.deviceVolume)
-    ) {
-      return;
-    }
-    await this.backend.setVolume(clamped);
-    if (generation !== this.commands.current) return;
-    this.deviceVolume = clamped;
-    if (this.targetId) this.volumes.set(this.targetId, clamped);
-    this.volumeGuardUntil = 0;
-  }
-
-  private async startObserve(
-    device: UpnpDeviceSnapshot,
-    eventUrl: string | undefined,
-    allowedHost: string,
-    token: number,
-  ): Promise<void> {
-    this.stopTimers();
-    const av = findService(device.services, 'AVTransport');
-    if (
-      this.deps.gena &&
-      this.deps.subscribe &&
-      eventUrl &&
-      av &&
-      endpointAllowed(eventUrl, allowedHost)
-    ) {
-      try {
-        if (!this.deps.gena) return;
-        await this.deps.gena.start(0);
-        if (this.shuttingDown || token !== this.sessionToken) return;
-        const callbackToken = randomBytes(16).toString('hex');
-        this.deps.gena.armToken(callbackToken);
-        this.pendingCallbackToken = callbackToken;
-        let subscribed: Awaited<ReturnType<typeof subscribeEvent>>;
-        try {
-          const callback = this.deps.gena.callbackUrl('avt', callbackToken);
-          subscribed = await this.deps.subscribe(eventUrl, callback, allowedHost);
-          if (token === this.sessionToken) this.deps.gena.trackSubscription(subscribed.sid);
-        } finally {
-          this.deps.gena.disarmToken(callbackToken);
-          if (this.pendingCallbackToken === callbackToken) this.pendingCallbackToken = null;
-        }
-        if (token !== this.sessionToken) {
-          await this.deps.unsubscribe?.(eventUrl, subscribed.sid, allowedHost);
-          return;
-        }
-        this.subscription = { sid: subscribed.sid, url: eventUrl, host: allowedHost };
-        const renew = this.deps.renew ?? renewEvent;
-        this.renewTimer = this.schedule(() => {
-          if (this.shuttingDown || token !== this.sessionToken) return;
-          void renew(eventUrl, subscribed.sid, allowedHost).catch((error) => {
-            this.log('warn', `GENA 续订失败: ${String(error)}`);
-          });
-        }, 120_000);
-      } catch (error) {
-        this.log('warn', `GENA 不可用，改为轮询: ${String(error)}`);
-      }
-    }
-    if (this.shuttingDown || token !== this.sessionToken) return;
-    this.pollTimer = this.schedule(() => {
-      void this.pollOnce();
-    }, 2000);
-  }
-
-  private startAirplayWatch(token: number): void {
-    this.stopTimers();
-    this.pollTimer = this.schedule(() => {
-      if (token !== this.sessionToken || this.mode !== 'airplay') return;
-      const status = this.deps.airplay?.status();
-      if (!status || !status.connected || status.error)
-        void this.loseAirplay(status?.error || 'device-offline');
-    }, 2000);
-  }
-
-  private loseLink(reason: string): Promise<void> {
+  loseLink(reason: string): Promise<void> {
     const token = this.sessionToken;
     return this.runRoute(async () => {
       if (!this.shuttingDown && token === this.sessionToken) await this.loseLinkBody(reason);
@@ -2394,7 +607,7 @@ export class OutputHost {
     this.sessionToken += 1;
     this.commands.bump();
     this.stopTimers();
-    await this.dropSubscription();
+    await this.dlnaDriver.dropSubscription();
     this.deps.media?.revokeSession(this.mediaSessionId);
     this.activeToken = null;
     this.diagnostics = '设备已断开，已暂停并保留队列。不会自动改回本机播放';
@@ -2406,80 +619,23 @@ export class OutputHost {
     this.publish();
   }
 
-  private loseAirplay(reason: string, token = this.sessionToken): Promise<void> {
-    return this.runRoute(async () => {
-      if (!this.shuttingDown && token === this.sessionToken) await this.loseAirplayBody(reason);
-    });
+  loseAirplay(reason: string, token = this.sessionToken): Promise<void> {
+    return this.airplayDriver.lose(reason, token);
   }
 
-  private async loseAirplayBody(reason: string): Promise<void> {
-    if (this.mode !== 'airplay' || this.link === 'lost') return;
-    this.link = 'lost';
-    this.playing = false;
-    this.airplayPaused = true;
-    this.sessionToken += 1;
-    this.commands.bump();
-    this.stopTimers();
-    this.diagnostics = 'AirPlay 已断开，已暂停。不会自动改从本机扬声器播出';
-    for (const stop of [
-      () => this.deps.local.setAirplayTap?.(0, false),
-      () => this.deps.local.pause(),
-    ]) {
-      try {
-        await stop();
-      } catch (error) {
-        this.log('warn', `断开时暂停本机失败: ${String(error)}`);
-      }
-    }
-    try {
-      await this.deps.airplay?.disconnect();
-    } catch (error) {
-      this.log('warn', `关闭 AirPlay 失败: ${String(error)}`);
-    }
-    this.emitPlayer('state-change', this.statePayload());
-    this.emitOutput({
-      type: 'session-ended',
-      payload: { reason, lastKnownPositionSec: this.position },
-    });
-    this.publish();
-  }
-
-  private async stopRemote(clearUrl: boolean): Promise<void> {
+  async stopRemote(clearUrl: boolean): Promise<void> {
     this.commands.bump();
     this.sessionToken += 1;
     this.stopTimers();
-    await this.dropSubscription();
-    if (this.backend) {
-      try {
-        await this.backend.stop();
-      } catch (error) {
-        this.log('warn', `停止 DLNA 失败: ${String(error)}`);
-      }
-    }
+    await this.dlnaDriver.stopSession();
+    await this.xiaomiDriver.stopSession();
     if (this.mode === 'airplay') {
-      // 每个资源独立释放；音频出口失败也必须断开发送器。
-      for (const stop of [
-        () => this.deps.local.setAirplayTap?.(0, false),
-        () => this.deps.local.pause(),
-        () => this.deps.airplay?.disconnect(),
-      ]) {
-        try {
-          await stop();
-        } catch (error) {
-          this.log('warn', `停止 AirPlay 失败: ${String(error)}`);
-        }
-      }
-      this.airplayPaused = false;
+      await this.airplayDriver.stopSession();
     }
     this.deps.media?.revokeSession(this.mediaSessionId);
-    this.backend = null;
-    this.backendBus = null;
-    this.device = null;
     this.activeToken = null;
     this.playing = false;
     this.playerTrackSeq = 0;
-    this.lastDlnaPollLogAt = 0;
-    this.lastDlnaPollLogKey = '';
     this.mode = 'local';
     this.link = 'up';
     this.targetId = null;
@@ -2487,68 +643,25 @@ export class OutputHost {
     if (clearUrl) this.originalUrl = '';
   }
 
-  private async dropSubscription(): Promise<void> {
-    this.disarmPendingCallback();
-    const current = this.subscription;
-    this.subscription = null;
-    if (!current) return;
-    this.deps.gena?.untrackSubscription(current.sid);
-    if (!this.deps.unsubscribe) return;
-    try {
-      await this.deps.unsubscribe(current.url, current.sid, current.host);
-    } catch (error) {
-      this.log('warn', `退订失败: ${String(error)}`);
-    }
+  stopTimers(): void {
+    this.dlnaDriver.stopTimers();
+    this.airplayDriver.stopTimers();
+    this.xiaomiDriver.stopTimers();
   }
 
-  private disarmPendingCallback(): void {
-    if (!this.pendingCallbackToken) return;
-    this.deps.gena?.disarmToken(this.pendingCallbackToken);
-    this.pendingCallbackToken = null;
-  }
-
-  private stopTimers(): void {
-    for (const timer of this.tapStatsTimers) timer.cancel();
-    this.tapStatsTimers.clear();
-    this.pollTimer?.cancel();
-    this.positionTimer?.cancel();
-    this.renewTimer?.cancel();
-    this.pollTimer = null;
-    this.positionTimer = null;
-    this.renewTimer = null;
-  }
-
-  private schedule(fn: () => void, ms: number): { cancel(): void } {
+  schedule(fn: () => void, ms: number): { cancel(): void } {
     return (this.deps.schedule ?? defaultSchedule)(fn, ms);
   }
 
-  private logDlnaPollState(
-    transportState?: string,
-    relTime?: string,
-    duration?: string,
-    trackUri?: string,
-  ): void {
-    const now = this.now();
-    const key = `${transportState || '-'}|${duration || '-'}|${trackUri || '-'}`;
-    if (key === this.lastDlnaPollLogKey && now - this.lastDlnaPollLogAt < DLNA_POLL_LOG_INTERVAL_MS)
-      return;
-    this.lastDlnaPollLogAt = now;
-    this.lastDlnaPollLogKey = key;
-    this.log(
-      'info',
-      `DLNA 状态: target=${this.targetName || this.targetId || '-'}, state=${transportState || '-'}, position=${relTime || '-'}, duration=${duration || '-'}, uri=${trackUri ? describeUrlForLog(trackUri) : '-'}`,
-    );
+  getDlnaTargetCount(): number {
+    return this.dlnaDriver.targetCount;
   }
 
-  private requireAirplay(): AirplayControl {
-    const airplay = this.deps.airplay;
-    if (!airplay?.available || !this.airplayActive) {
-      throw new Error('AirPlay 发送未连接');
-    }
-    return airplay;
+  getDlnaFailureDiagnostics(): string {
+    return this.dlnaDriver.failureDiagnosticsText();
   }
 
-  private statePayload() {
+  statePayload(): DriverStatePayload {
     return {
       playing: this.link === 'up' && this.playing,
       paused: !(this.link === 'up' && this.playing),
@@ -2564,26 +677,23 @@ export class OutputHost {
     };
   }
 
-  private playerEventTrackSeq(fallback = this.trackSeq): number {
+  playerEventTrackSeq(fallback = this.trackSeq): number {
     return this.playerTrackSeq > 0 ? this.playerTrackSeq : fallback;
   }
 
-  private emitPlayer(event: string, ...args: unknown[]): void {
+  emitPlayer(event: string, ...args: unknown[]): void {
     if (this.shuttingDown) return;
     this.deps.emitPlayer?.(event, ...args);
   }
 
-  private emitOutput(event: { type: string; payload?: unknown }): void {
+  emitOutput(event: { type: string; payload?: unknown }): void {
     if (this.shuttingDown) return;
     this.deps.emitOutput?.(event);
   }
 
-  private publish(): void {
+  publish(): void {
     if (this.shuttingDown) return;
-    if (this.mode === 'xiaomi' && this.backend instanceof XiaomiBackend) {
-      this.lastXiaomiPublishedSeek = this.backend.seekCapability;
-      this.lastXiaomiPublishedRelayed = Boolean(this.activeToken);
-    }
+    this.xiaomiDriver.notePublished();
     this.emitOutput({
       type: 'session-changed',
       payload: {
@@ -2603,37 +713,6 @@ export class OutputHost {
     this.emitPlayer('error', { code: 'output-source-stale', message: this.diagnostics });
     this.publish();
   }
-}
-
-function clampVolume(volume: number): number {
-  if (!Number.isFinite(volume)) return 0;
-  return Math.max(0, Math.min(100, Math.round(volume)));
-}
-
-function pickDlnaDisplayName(
-  entry: { name?: string | null; server?: string | null },
-  previousName?: string | null,
-): string {
-  const explicit = cleanDisplayName(entry.name);
-  if (explicit) return explicit;
-  const previous = cleanDisplayName(previousName);
-  if (previous && !looksLikeSsdpServer(previous)) return previous;
-  const server = cleanDisplayName(entry.server);
-  if (server?.toLowerCase().includes('smartshare')) return 'SmartShare';
-  return 'DLNA 设备';
-}
-
-function cleanDisplayName(value?: string | null): string {
-  return String(value ?? '').trim();
-}
-
-function looksLikeSsdpServer(value: string): boolean {
-  return /\bUPnP\/\d/i.test(value) || /^[A-Za-z]+\/[\d.]/.test(value);
-}
-
-function defaultSchedule(fn: () => void, ms: number): { cancel(): void } {
-  const timer = setInterval(fn, ms);
-  return { cancel: () => clearInterval(timer) };
 }
 
 let singleton: OutputHost | null = null;
