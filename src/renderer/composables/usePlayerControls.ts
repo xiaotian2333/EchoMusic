@@ -240,7 +240,11 @@ export function usePlayerControls() {
   );
   const isAudioQualityHidden = (quality: AudioQualityValue) =>
     settingStore.viperQualityEnabled === false && isViperAudioQuality(quality);
+  const isAudioQualityDeviceBlocked = (quality: AudioQualityValue): boolean =>
+    Boolean(player.xiaomiNoFlacLocked) &&
+    ['flac', 'high', 'viper_clear', 'viper_tape', 'viper_atmos'].includes(quality);
   const getAudioQualityAccessReason = (quality: AudioQualityValue) => {
+    if (isAudioQualityDeviceBlocked(quality)) return '当前设备不支持该音质';
     if (currentTrack.value && isAudioQualityHidden(quality)) return '蝰蛇音质未开启';
     if (!qualityAccessResource.value) return '';
     const entry = audioQualityAccessEntry.value;
@@ -272,6 +276,7 @@ export function usePlayerControls() {
   );
 
   const isAudioQualityDisabled = (quality: AudioQualityValue) => {
+    if (isAudioQualityDeviceBlocked(quality)) return true;
     if (isAudioQualityHidden(quality)) return true;
     if (!currentTrack.value) return true;
     if (isAudioSourceSwitching.value) return true;
@@ -618,6 +623,7 @@ export function usePlayerControls() {
     hasCatalogAudioSourceOption,
     isAudioEffectPresetSelectionDisabled,
     isAudioQualityDisabled,
+    isAudioQualityDeviceBlocked,
     isAudioQualityHidden,
     audioQualityAccessLookupKey,
     isAudioQualityAccessLoading,

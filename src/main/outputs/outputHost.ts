@@ -981,6 +981,7 @@ export class OutputHost {
       displayName: target.displayName,
       manufacturer: '小米',
       modelName: target.hardware || target.model || undefined,
+      hardware: target.hardware || undefined,
       modelDescription: target.model || undefined,
       note: xiaomiTargetNote(target),
       lastSeenAt: this.now(),

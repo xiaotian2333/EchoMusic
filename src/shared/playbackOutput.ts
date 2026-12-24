@@ -35,6 +35,8 @@ export interface OutputTargetIdentity {
   manufacturer?: string;
   manufacturerUrl?: string;
   modelName?: string;
+  /** 厂商硬件型号代码（小米云端设备为 hardware 字段，如 L05B / LX06）。 */
+  hardware?: string;
   modelDescription?: string;
   modelNumber?: string;
   modelUrl?: string;

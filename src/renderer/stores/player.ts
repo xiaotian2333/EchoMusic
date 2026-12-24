@@ -220,6 +220,7 @@ export const usePlayerStore = defineStore(
         ? () => domainAffinityStore.prefetchNetworkIdentity()
         : undefined,
       () => outputStore.snapshot?.protocol,
+      () => (outputStore.xiaomiNoFlacLocked ? '320' : null),
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
@@ -808,7 +809,9 @@ export const usePlayerStore = defineStore(
       }
     };
 
-    const audioManager = createAudioManager(state, engine, refreshCurrentTrack, settingStore);
+    const audioManager = createAudioManager(state, engine, refreshCurrentTrack, settingStore, () =>
+      outputStore.xiaomiNoFlacLocked ? '320' : null,
+    );
     const configuredProviderPath = () =>
       settingStore.dspProviderEnabled
         ? settingStore.dspProviderPath.trim() || undefined
@@ -2292,6 +2295,7 @@ export const usePlayerStore = defineStore(
       selectSpatialAudioEffect,
       // State-like (actually actions but Pinia treats them as actions)
       getEffectiveAudioQuality: resolver.getEffectiveAudioQuality,
+      xiaomiNoFlacLocked: computed(() => Boolean(outputStore.xiaomiNoFlacLocked)),
       getResolvedAudioQuality: resolver.getResolvedAudioQuality,
       ensureTrackRelateGoods: resolver.ensureTrackRelateGoods,
       resolveAudioUrl: resolver.resolveAudioUrl,

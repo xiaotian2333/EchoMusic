@@ -14,10 +14,15 @@ export const createAudioManager = (
     ReturnType<typeof useSettingStore>,
     'defaultAudioQuality' | 'stemMixingEnabled'
   >,
+  getQualityCeiling?: () => string | null,
 ) => {
   const isSourceSwitching = () =>
     state.audioSourceRefreshRequestSeq != null &&
     state.audioSourceRefreshRequestSeq === state.playbackRequestSeq;
+
+  const ABOVE_HIGH320 = new Set(['flac', 'high', 'viper_clear', 'viper_tape', 'viper_atmos']);
+  const applyQualityCeiling = (quality: AudioQualityValue): AudioQualityValue =>
+    getQualityCeiling?.() === '320' && ABOVE_HIGH320.has(quality) ? '320' : quality;
 
   const normalizeVolume = (value: number, fallback = DEFAULT_PLAYER_VOLUME) => {
     const candidate = Number.isFinite(value) ? value : fallback;
@@ -121,7 +126,7 @@ export const createAudioManager = (
 
   const setPreferredAudioQuality = (quality: AudioQualityValue) => {
     if (isSourceSwitching()) return;
-    const nextQuality = normalizeQuality(quality);
+    const nextQuality = applyQualityCeiling(normalizeQuality(quality));
     const changed =
       settingStore.defaultAudioQuality !== nextQuality ||
       state.currentAudioQualityOverride !== null ||
@@ -147,7 +152,7 @@ export const createAudioManager = (
     options?: { refresh?: boolean },
   ) => {
     if (isSourceSwitching()) return;
-    const nextQuality = quality ? normalizeQuality(quality) : null;
+    const nextQuality = quality ? applyQualityCeiling(normalizeQuality(quality)) : null;
     if (
       state.currentAudioQualityOverride === nextQuality &&
       (state.currentResolvedAudioQuality === nextQuality ||
@@ -167,7 +172,7 @@ export const createAudioManager = (
 
   const preferCurrentTrackCatalogQuality = (quality: AudioQualityValue) => {
     if (!state.currentTrackId || isSourceSwitching()) return;
-    const nextQuality = normalizeQuality(quality);
+    const nextQuality = applyQualityCeiling(normalizeQuality(quality));
     const trackId = String(state.currentTrackId);
     // 当前曲目的手动音质覆盖会持续到切歌，用于在云盘/曲库音源间来回切换时保持用户选择。
     const changed =

@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 
+import * as xiaomiCastShared from '../src/shared/xiaomiCast.ts';
+
 const code = transformSync(readFileSync('src/renderer/stores/output.ts', 'utf8'), {
   loader: 'ts',
   format: 'cjs',
@@ -51,6 +53,7 @@ function fixture(t, enabled = false) {
         vue,
         pinia: { defineStore: (_id, setup) => setup },
         './setting': { useSettingStore: () => settings },
+        '../../shared/xiaomiCast': xiaomiCastShared,
       })[id],
     module,
     module.exports,

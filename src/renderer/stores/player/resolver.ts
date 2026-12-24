@@ -220,6 +220,7 @@ export const createResolver = (
   ) => Promise<ResolvedAudioSource>,
   prefetchCatalogNetworkIdentity?: () => Promise<string | null>,
   getOutputProtocol?: () => string | undefined,
+  getOutputQualityCeiling?: () => string | null,
 ) => {
   const getEffectiveAudioQuality = (track?: Pick<Song, 'id'>): AudioQualityValue => {
     const isCurrentTrack = !track || String(track.id) === String(state.currentTrackId);
@@ -227,7 +228,13 @@ export const createResolver = (
       (isCurrentTrack ? state.currentAudioQualityOverride : null) ??
         settingStore.defaultAudioQuality,
     );
-    return clampPreferredAudioQuality(quality, settingStore.viperQualityEnabled);
+    const base = clampPreferredAudioQuality(quality, settingStore.viperQualityEnabled);
+    const ceiling =
+      typeof getOutputQualityCeiling === 'function' ? getOutputQualityCeiling() : null;
+    return ceiling === '320' &&
+      ['flac', 'high', 'viper_clear', 'viper_tape', 'viper_atmos'].includes(base)
+      ? '320'
+      : base;
   };
 
   const getResolvedAudioQuality = (track: Pick<Song, 'id' | 'relateGoods'>): AudioQualityValue => {

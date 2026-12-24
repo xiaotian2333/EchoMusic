@@ -238,3 +238,28 @@ export function chooseXiaomiDeliveryMode(input: {
     reason: mode === 'direct' ? '已设置公网直链（异地模式）' : '公网链接可直达，直投原始 URL',
   };
 }
+
+/** 已知不支持 FLAC 编码的小爱音箱硬件型号（精确匹配，大小写不敏感）。 */
+export const XIAOMI_NO_FLAC_HARDWARE_MODELS = ['L05B', 'L05C', 'LX05', 'LX06', 'L16A'] as const;
+
+/** 高于「高品质(320)」的音质档位（无损及 Hi-Res / 蝰蛇等）。 */
+const ABOVE_HIGH_QUALITY_VALUES = [
+  'flac',
+  'high',
+  'viper_clear',
+  'viper_tape',
+  'viper_atmos',
+] as const;
+
+export const XIAOMI_UNSUPPORTED_QUALITY_TEXT = '当前设备不支持该音质';
+export const XIAOMI_NO_FLAC_MAX_QUALITY = '320';
+
+export function isXiaomiNoFlacHardware(hardware?: string | null): boolean {
+  if (typeof hardware !== 'string') return false;
+  const hw = hardware.trim().toUpperCase();
+  return (XIAOMI_NO_FLAC_HARDWARE_MODELS as readonly string[]).includes(hw);
+}
+
+export function isXiaomiQualityAboveHigh(quality: string): boolean {
+  return (ABOVE_HIGH_QUALITY_VALUES as readonly string[]).includes(quality);
+}

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, effectScope, ref, watch } from 'vue';
 import { useSettingStore } from './setting';
-import type { XiaomiAuthStatus } from '../../shared/xiaomiCast';
+import { isXiaomiNoFlacHardware, type XiaomiAuthStatus } from '../../shared/xiaomiCast';
 
 export interface OutputTargetView {
   targetId: string;
@@ -12,6 +12,7 @@ export interface OutputTargetView {
   manufacturer?: string;
   manufacturerUrl?: string;
   modelName?: string;
+  hardware?: string;
   modelDescription?: string;
   modelNumber?: string;
   modelUrl?: string;
@@ -61,6 +62,15 @@ export const useOutputStore = defineStore('output', () => {
   const targets = ref<OutputTargetView[]>([]);
   const snapshot = ref<OutputSessionView | null>(null);
   const xiaomiAuth = ref<XiaomiAuthStatus | null>(null);
+  const connectedXiaomiHardware = computed(() => {
+    const current = snapshot.value;
+    if (!current || current.protocol !== 'xiaomi' || !current.targetId) return '';
+    const target = targets.value.find(
+      (item) => item.protocol === 'xiaomi' && item.targetId === current.targetId,
+    );
+    return target?.hardware || target?.modelName || '';
+  });
+  const xiaomiNoFlacLocked = computed(() => isXiaomiNoFlacHardware(connectedXiaomiHardware.value));
   const diagnostics = ref('网络播放未开启');
   const remoteSearching = ref(false);
   const error = ref('');
@@ -273,6 +283,8 @@ export const useOutputStore = defineStore('output', () => {
     visibleTargets,
     snapshot,
     xiaomiAuth,
+    connectedXiaomiHardware,
+    xiaomiNoFlacLocked,
     diagnostics,
     error,
     busy,
