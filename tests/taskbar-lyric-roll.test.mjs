@@ -43,6 +43,7 @@ function harness() {
             lyric: vue.ref(null),
             line: vue.ref(null),
             nextLine: vue.ref(null),
+            lineEndLine: vue.ref(null),
             timeMs: vue.ref(0),
             error: vue.ref(''),
           }),

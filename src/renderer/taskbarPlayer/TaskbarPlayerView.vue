@@ -32,7 +32,8 @@ import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import { isLyricLineFiltered } from '@/utils/lyricFilter';
 import { resolveLyricSnapTargetMs } from '@/utils/lyricSnap';
 import { resolveContentWidth, MIN_CONTENT_WIDTH } from './lyricWidth';
-const { snapshot, playback, lyric, line, nextLine, timeMs, error } = useTaskbarLyrics();
+const { snapshot, playback, lyric, line, nextLine, lineEndLine, timeMs, error } =
+  useTaskbarLyrics();
 const settings = ref({ ...DEFAULT_TASKBAR_LYRIC_SETTINGS });
 const dark = ref(true);
 const anchor = ref<'left' | 'center' | 'right'>('left');
@@ -194,7 +195,8 @@ const handleTaskbarPointerUp = () => {
 };
 const lineEndTimeMs = computed(() => {
   if (!line.value) return undefined;
-  if (nextLine.value) return nextLine.value.time * 1000;
+  // 用原始时间轴上的紧邻下一行界定当前行结束：中间被过滤行的时长不计入当前行滚动。
+  if (lineEndLine.value) return lineEndLine.value.time * 1000;
   const durationMs = playback.value?.clock?.durationMs ?? (playback.value?.duration ?? 0) * 1000;
   return durationMs > 0 ? durationMs + (lyric.value?.timeOffset ?? 0) : undefined;
 });
