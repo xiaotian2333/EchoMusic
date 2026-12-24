@@ -445,6 +445,7 @@ export class OutputHost {
   private offlineStreak = 0;
   private diagnostics = '网络播放未开启';
   private pollTimer: { cancel(): void } | null = null;
+  private positionTimer: { cancel(): void } | null = null;
   private renewTimer: { cancel(): void } | null = null;
   private readonly tapStatsTimers = new Set<{ cancel(): void }>();
   private subscription: { sid: string; url: string; host: string } | null = null;
@@ -1400,6 +1401,8 @@ export class OutputHost {
     this.pollTimer = this.schedule(() => {
       void this.pollOnce();
     }, 2000);
+    // 云端状态轮询 2 秒一次不足以驱动 UI 自然进度：用本地插值定时器按音箱锚点/墙钟高频补发 time-update。
+    this.positionTimer = this.schedule(() => this.tickXiaomiPosition(), 270);
     this.diagnostics = '已连接小米音箱。音频经本机局域网中转发送，本机音效不会作用在投放音频上';
 
     if (handoffUrl) {
@@ -1942,6 +1945,30 @@ export class OutputHost {
     }
   }
 
+  /**
+   * 纯本地位置补帧（270ms，穿过 PlayerEngine 250ms 节流阈值）：不发任何小米云请求，
+   * 直接用 backend.currentPositionSec() 的锚点+墙钟插值向播放器与歌词端发 time-update。
+   * 仅在确认播放中输出，暂停/切歌装载/断连时静默跳过，EOF 判定仍交给 2 秒云端轮询。
+   */
+  private tickXiaomiPosition(): void {
+    if (
+      this.shuttingDown ||
+      this.mode !== 'xiaomi' ||
+      this.link !== 'up' ||
+      !this.playing ||
+      !(this.backend instanceof XiaomiBackend) ||
+      this.trackSeq <= 0
+    ) {
+      return;
+    }
+    this.position = this.backend.currentPositionSec();
+    this.emitPlayer('time-update', {
+      time: this.position,
+      trackSeq: this.playerEventTrackSeq(),
+      generation: this.routeEpoch,
+    });
+  }
+
   private async pollXiaomiOnce(): Promise<void> {
     if (
       this.shuttingDown ||
@@ -2418,8 +2445,10 @@ export class OutputHost {
     for (const timer of this.tapStatsTimers) timer.cancel();
     this.tapStatsTimers.clear();
     this.pollTimer?.cancel();
+    this.positionTimer?.cancel();
     this.renewTimer?.cancel();
     this.pollTimer = null;
+    this.positionTimer = null;
     this.renewTimer = null;
   }
 

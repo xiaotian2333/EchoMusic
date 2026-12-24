@@ -180,7 +180,7 @@ async function harness(t, options = {}) {
     }),
     media,
     allowLoopbackRelay: true,
-    schedule: () => ({ cancel() {} }),
+    schedule: options.schedule ?? (() => ({ cancel() {} })),
     emitPlayer: (event, ...args) => player.push([event, ...args]),
     emitOutput: (event) => outputEvents.push(event),
     log: () => {},
@@ -386,4 +386,70 @@ test('小米交接优先使用预解析 MP3 且只推一次偏移流；本机 OG
   assert.equal(result2.ok, true);
   assert.equal(box2.host.snapshot().protocol, 'xiaomi');
   assert.equal(box2.xiaomi.playUrlCalls.length, 0);
+});
+
+test('小米播放期间 270ms 本地插值定时器平滑推进 time-update，暂停后停止推进且断连清理定时器', async (t) => {
+  const intervals = [];
+  const box = await harness(t, {
+    localPlaying: true,
+    localPath: `${origin}/local-cur.mp3`,
+    localTimePos: 30,
+    schedule: (fn, ms) => {
+      const handle = { fn, ms, cancelled: false };
+      intervals.push(handle);
+      return {
+        cancel() {
+          handle.cancelled = true;
+        },
+      };
+    },
+  });
+  await box.host.refresh();
+  assert.deepEqual(
+    await box.host.connect('mi-spk-1', undefined, {
+      url: `${origin}/pos-track.mp3`,
+      mime: 'audio/mpeg',
+      durationMs: 180_000,
+    }),
+    { ok: true },
+  );
+  // connect 完成后处于播放态（playBody 置 playing=true）。
+  box.xiaomi.status = {
+    status: 1,
+    volume: 30,
+    positionSec: 32,
+    durationSec: 180,
+    positionReported: true,
+  };
+  await box.host.pollOnce();
+
+  const positionTimers = intervals.filter((item) => item.ms === 270 && !item.cancelled);
+  assert.equal(positionTimers.length, 1, '应注册一个 270ms 位置补帧定时器');
+
+  const beforeTicks = box.player.filter(([name]) => name === 'time-update').length;
+  box.advance(300);
+  positionTimers[0].fn();
+  box.advance(300);
+  positionTimers[0].fn();
+  const ticks = box.player
+    .filter(([name]) => name === 'time-update')
+    .slice(beforeTicks)
+    .map(([, payload]) => payload.time);
+  assert.equal(ticks.length, 2, '不跑 2s 云端轮询也应独立发出平滑 time-update');
+  assert.ok(ticks[1] > ticks[0] + 0.2 && ticks[0] > 32, `时间应随墙钟递增: ${ticks}`);
+
+  // 暂停后本地补帧不再推进。
+  await box.host.pause();
+  const afterPauseCount = box.player.filter(([name]) => name === 'time-update').length;
+  box.advance(500);
+  positionTimers[0].fn();
+  assert.equal(
+    box.player.filter(([name]) => name === 'time-update').length,
+    afterPauseCount,
+    '暂停时补帧定时器不得再推进进度',
+  );
+
+  // 切回本机后位置定时器被取消回收。
+  await box.host.activateLocal('user');
+  assert.equal(positionTimers[0].cancelled, true, '离开小米会话应取消位置定时器');
 });
