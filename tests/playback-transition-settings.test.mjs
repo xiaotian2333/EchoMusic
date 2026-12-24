@@ -80,9 +80,13 @@ function setup({
   metadata = async () => null,
   onDomainAffinityFailure,
   handleOutputDeviceError,
+  outputProtocol,
   lyrics = { clear: noop, setLyric: noop, fetchLyrics: noop },
 } = {}) {
+  let currentOutputProtocol = outputProtocol ?? 'local';
   const calls = {
+    infos: [],
+    begins: 0,
     prepared: [],
     commits: [],
     cancelled: [],
@@ -202,7 +206,10 @@ function setup({
       calls.seeks.push(time);
       return seek ? seek(time) : Promise.resolve();
     },
-    beginNextSourcePreparation: () => (begin ? begin(++requestId) : Promise.resolve(++requestId)),
+    beginNextSourcePreparation: () => {
+      calls.begins++;
+      return begin ? begin(++requestId) : Promise.resolve(++requestId);
+    },
     prepareNextSource: (source, id, normalizationGainDb, auxSources, auxiliaryCandidateUrls) => {
       calls.prepared.push({
         source,
@@ -248,7 +255,7 @@ function setup({
   const module = { exports: {} };
   const dependencies = {
     '@/utils/logger': {
-      info: noop,
+      info: (...args) => calls.infos.push(args),
       warn: (...args) => calls.warnings.push(args),
       error: (...args) => calls.warnings.push(args),
     },
@@ -353,6 +360,8 @@ function setup({
     undefined,
     undefined,
     onDomainAffinityFailure,
+    undefined,
+    () => currentOutputProtocol,
   );
   const audioModule = { exports: {} };
   new Function('require', 'module', 'exports', audioCode)(
@@ -374,6 +383,9 @@ function setup({
     queue,
     calls,
     changeSettings,
+    setOutputProtocol: (protocol) => {
+      currentOutputProtocol = protocol;
+    },
     playlist,
     engine,
     fmStore,
@@ -2961,4 +2973,101 @@ test('旧卡死恢复完成不能播放或覆盖新曲目的状态', async () =>
   assert.deepEqual(e.calls.seeks, []);
   assert.equal(e.state.enginePlayback.status, 'loading');
   assert.equal(e.state.currentTrackId, 'b');
+});
+
+test('DLNA / 小米投放期间禁用本地无缝预准备并清理残留，切回本地后恢复', async () => {
+  for (const protocol of ['dlna', 'xiaomi']) {
+    const e = setup();
+    e.settings.effectiveTrackTransitionMode = 'gapless';
+    await e.manager.prepareGaplessNext();
+    await flush();
+    assert.equal(e.calls.begins, 1, protocol);
+    assert.equal(e.calls.prepared.length, 1, protocol);
+
+    e.setOutputProtocol(protocol);
+    // 模拟 timeupdate 驱动的预取 tick，并验证切入投放前已准备好的源不会残留
+    for (let tick = 0; tick < 20; tick++) {
+      e.state.currentTime = 80 + tick * 0.28;
+      await e.manager.prepareGaplessNext();
+      await flush();
+    }
+    assert.equal(e.calls.begins, 1, `${protocol} 不应再发起本地预准备`);
+    assert.equal(e.calls.prepared.length, 1, `${protocol} 不应再提交原生预准备`);
+    assert.equal(
+      e.calls.infos.filter((args) => args[1] === 'Gapless prepare requested').length,
+      1,
+      `${protocol} 不应刷 Gapless prepare requested`,
+    );
+    assert.equal(e.manager.activateGaplessPreparedTransition(101), false, protocol);
+
+    // 手动下一首走完整加载，不提交本地预准备源
+    await e.manager.next();
+    await flush();
+    assert.equal(e.state.currentTrackId, 'b', protocol);
+    assert.deepEqual(e.calls.commits, [], protocol);
+    assert.equal(e.calls.loads.at(-1).url, 'https://audio.test/b.flac', protocol);
+
+    // 切回本地输出后恢复无缝预准备
+    e.state.playbackIntent.phase = 'ready';
+    e.state.enginePlayback.status = 'playing';
+    e.state.awaitingTrackLoad = false;
+    e.state.duration = 100;
+    e.setOutputProtocol('local');
+    e.state.currentTime = e.state.duration - 15;
+    await e.manager.prepareGaplessNext();
+    await flush();
+    assert.equal(e.calls.begins, 2, `${protocol} 切回本地后应恢复预准备`);
+    assert.equal(e.calls.prepared.length, 2, protocol);
+  }
+});
+
+test('beginNextSourcePreparation 返回 null 时不逐 tick 重试刷屏，EOF 仍走普通切歌', async () => {
+  const e = setup({ begin: () => Promise.resolve(null) });
+  e.settings.effectiveTrackTransitionMode = 'gapless';
+  for (let tick = 0; tick < 30; tick++) {
+    e.state.currentTime = 80 + tick * 0.28;
+    await e.manager.prepareGaplessNext();
+    await flush();
+  }
+  assert.equal(e.calls.begins, 1, '原生拒绝登记后同一上下文只尝试一次');
+  assert.equal(e.calls.prepared.length, 0);
+  assert.equal(e.calls.infos.filter((args) => args[1] === 'Gapless prepare requested').length, 1);
+
+  await naturalEndHandler(e)();
+  await flush();
+  assert.equal(e.state.currentTrackId, 'b');
+  assert.equal(e.calls.loads.length, 1);
+});
+
+test('下一首解析空地址或抛异常时不逐 tick 重试刷屏', async () => {
+  const empty = setup({ resolve: async () => ({ url: '' }) });
+  for (let tick = 0; tick < 15; tick++) {
+    empty.state.currentTime = 80 + tick * 0.28;
+    await empty.manager.prepareGaplessNext();
+    await flush();
+  }
+  assert.equal(empty.calls.audioResolves.filter((item) => item.trackId === 'b').length, 1);
+  assert.equal(
+    empty.calls.warnings.filter((args) => args[1] === 'Gapless prepare skipped: empty resolved url')
+      .length,
+    1,
+  );
+
+  const failing = setup({
+    resolve: async (song) => {
+      if (song.id === 'b') throw new Error('network down');
+      return { url: `https://audio.test/${song.id}.flac` };
+    },
+  });
+  for (let tick = 0; tick < 15; tick++) {
+    failing.state.currentTime = 80 + tick * 0.28;
+    await failing.manager.prepareGaplessNext();
+    await flush();
+  }
+  assert.equal(failing.calls.audioResolves.filter((item) => item.trackId === 'b').length, 1);
+  assert.equal(
+    failing.calls.warnings.filter((args) => args[1] === 'Prepare gapless next source failed:')
+      .length,
+    1,
+  );
 });

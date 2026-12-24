@@ -401,6 +401,13 @@ export const createPlaybackManager = (
     return Math.max(-1, Math.min(1, parsed));
   };
 
+  // 远端原曲投放（DLNA / 小米音箱）与主进程 outputHost.ownsTransport 口径一致：
+  // 设备自行拉流解码，本机不输出音频。
+  const isRemoteCastOutput = () => {
+    const outputProtocol = getOutputProtocol?.() ?? 'local';
+    return outputProtocol === 'dlna' || outputProtocol === 'xiaomi';
+  };
+
   const shouldLoadStemMix = (track?: Song | null) => {
     if (!settingStore.stemMixingEnabled) return false;
     // 远端原曲投放（DLNA / 小米音箱）不走本机多轨解码，禁止解析/附加 .mkv 分轨。
@@ -999,6 +1006,8 @@ export const createPlaybackManager = (
     ].join('|');
 
   const canAutoAdvanceGaplessly = () =>
+    // 投放（DLNA / 小米音箱）由远端设备接管播放，禁用本机无缝预准备与过渡
+    !isRemoteCastOutput() &&
     !state.abLoop.enabled &&
     canPrepareGaplessForQueue(
       state.currentSourceQueueId ?? playlistStore.activeQueue?.id,
@@ -1236,6 +1245,7 @@ export const createPlaybackManager = (
   const takeGaplessPreparedSource = (
     decision: PlaybackNextDecision,
   ): GaplessPreparedSource | null => {
+    if (!canAutoAdvanceGaplessly()) return null;
     const key = getGaplessPrepareKey(decision);
     if (gaplessPreparedSource?.key !== key) return null;
     const prepared = gaplessPreparedSource;
@@ -1248,6 +1258,11 @@ export const createPlaybackManager = (
     transition?: TrackTransitionPlaybackInfo,
   ): boolean => {
     if (!seq) return false;
+    if (isRemoteCastOutput()) {
+      // 投放由远端设备出声，本地预准备流不接管也不触发边界恢复/暂停。
+      if (gaplessPreparedSource || gaplessPreparingKey) clearGaplessPreparedSource(false);
+      return false;
+    }
     if (adoptedNativeSeqs.has(seq)) return true;
     const retained = invalidatedGaplessSources.get(seq);
     invalidatedGaplessSources.delete(seq);
@@ -1512,7 +1527,8 @@ export const createPlaybackManager = (
       getPlaybackIsLoading(state)
     ) {
       if (!gaplessAllowed && (gaplessPreparingKey || gaplessPreparedSource)) {
-        clearGaplessPreparedSource();
+        // 投放态下丢弃的本地预准备源不记入失效恢复表，避免残留源触发本地暂停/重载。
+        clearGaplessPreparedSource(!isRemoteCastOutput());
       }
       return Promise.resolve();
     }
@@ -1629,8 +1645,12 @@ export const createPlaybackManager = (
         };
         preparationTimeout = window.setTimeout(context.expire, timeoutSecs * 1000);
         requestId = await engine.beginNextSourcePreparation();
-        if (!requestId) return;
         if (gaplessPreparingContext !== context) {
+          return;
+        }
+        if (!requestId) {
+          // 原生/输出宿主拒绝登记（如投放接管传输）：同一上下文不逐帧重试，切歌仍走完整重载。
+          timedOutGaplessPrepareKey = attemptKey;
           return;
         }
         gaplessPreparingRequestId = requestId;
@@ -1659,12 +1679,14 @@ export const createPlaybackManager = (
         }
         if (gaplessPreparingContext !== context || gaplessPreparingRequestId !== requestId) return;
         if (!resolved.url) {
+          timedOutGaplessPrepareKey = attemptKey;
           logger.warn('PlayerPlayback', 'Gapless prepare skipped: empty resolved url', {
             targetTrackId,
           });
           return;
         }
         if (stemMixTransition && stemMixAuxSources.length !== 2) {
+          timedOutGaplessPrepareKey = attemptKey;
           logger.warn(
             'PlayerPlayback',
             'Stem-mix transition skipped: next track stems unavailable',
@@ -1748,7 +1770,11 @@ export const createPlaybackManager = (
         gaplessPreparedSource = buildPrepared(nativeSeq);
         preparedCommitted = true;
       } catch (error) {
-        logger.warn('PlayerPlayback', 'Prepare gapless next source failed:', error);
+        if (gaplessPreparingContext === context) {
+          // 解析异常同样不逐 tick 重试刷日志，避免断网时打满请求；正常切歌不受此键限制。
+          timedOutGaplessPrepareKey = attemptKey;
+          logger.warn('PlayerPlayback', 'Prepare gapless next source failed:', error);
+        }
       } finally {
         if (preparationTimeout !== null) window.clearTimeout(preparationTimeout);
         settleRegistration();
