@@ -26,9 +26,10 @@ const sameSkinValue = (left: unknown, right: unknown): boolean => {
 };
 
 /**
- * 保留未在本次 defaults 中声明的已存字段。
+ * 仅在 `preserveExtraFields: true` 时调用：保留未在本次 defaults 中声明的已存字段。
  * 文本样式设置组件只传 LYRIC_TEXT_STYLE_DEFAULTS，而同一皮肤还存有封面轮播、
  * 动态封面等其它字段；读写时透传这些字段，避免局部设置组件覆盖掉同皮肤其它配置。
+ * 注意：此处不区分字段来源，存储中未知的历史脏键也会一并透传回运行态配置与持久化存储。
  */
 const mergePreservedFields = <T extends Record<string, unknown>>(
   defaults: T,
@@ -47,7 +48,8 @@ export interface UseLyricSkinOptions {
   validate?: LyricsSkinSettings['validate'];
   /**
    * 局部设置子组件（如 LyricTextStyleSettings）只声明皮肤字段的子集，
-   * 显式开启后读写时透传同皮肤的其它已存字段；全量皮肤默认关闭以清理未知脏键。
+   * 显式开启后读写时透传同皮肤的其它已存字段（含未知历史脏键，亦会原样透传）；
+   * 默认 false：settings 与 patch 仅保留 defaults 声明的键，用于全量皮肤清理未知脏键。
    */
   preserveExtraFields?: boolean;
 }
@@ -67,13 +69,11 @@ export interface LyricSkinHandle<T extends Record<string, unknown> = Record<stri
 export function useLyricSkin<T extends Record<string, unknown> = Record<string, unknown>>(
   skinKey: string | Ref<string>,
   defaults: T,
-  validateOrOptions?: LyricsSkinSettings['validate'] | UseLyricSkinOptions,
+  options?: UseLyricSkinOptions,
 ): LyricSkinHandle<T> {
   const settingStore = useSettingStore();
-  const validate =
-    typeof validateOrOptions === 'function' ? validateOrOptions : validateOrOptions?.validate;
-  const preserveExtraFields =
-    typeof validateOrOptions === 'object' && Boolean(validateOrOptions?.preserveExtraFields);
+  const validate = options?.validate;
+  const preserveExtraFields = Boolean(options?.preserveExtraFields);
   const key = computed(() => (typeof skinKey === 'string' ? skinKey : skinKey.value));
   const settings = computed<T>(() => {
     const stored = settingStore.lyricsPageSkinConfigs[key.value];

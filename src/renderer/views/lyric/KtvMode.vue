@@ -188,7 +188,8 @@ const currentLayoutRef = ref<HTMLElement | null>(null);
 const textSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 let layoutObserver: ResizeObserver | null = null;
 let segmentLayouts: Array<{
-  width: number;
+  /** 该时间片在一维推进坐标系中占据的跨度（各 fragment 步长之和，含相邻盒间距）。 */
+  span: number;
   fragments: Array<{ width: number; offset: number; box: HTMLElement; fill: HTMLElement }>;
 }> = [];
 /** 当前句实际渲染字号（像素），用于按 Next `fade = max(1, em * 1.2 * wordFadeWidth)` 计算渐变宽度。 */
@@ -277,69 +278,98 @@ const currentSegments = computed(() => {
 
 const measureSegments = () => {
   stackFontSize = readStackFontSize();
-  let cursor = 0;
-  segmentLayouts = Array.from(
+  const segmentElements = Array.from(
     currentLayoutRef.value?.querySelectorAll<HTMLElement>('.ktv-segment') ?? [],
-    (segment) => {
-      const fragments = Array.from(segment.querySelectorAll<HTMLElement>('.ktv-fragment')).map(
-        (fragment) => {
-          const width = fragment.getBoundingClientRect().width;
-          const offset = cursor;
-          cursor += width;
-          return {
-            width,
-            offset,
-            box: fragment,
-            fill: fragment.querySelector<HTMLElement>('.ktv-line-fill')!,
-          };
-        },
-      );
-      return { width: fragments.reduce((sum, fragment) => sum + fragment.width, 0), fragments };
-    },
   );
+  const measured = segmentElements.map((segment) =>
+    Array.from(segment.querySelectorAll<HTMLElement>('.ktv-fragment')).map((fragment) => {
+      const rect = fragment.getBoundingClientRect();
+      return {
+        box: fragment,
+        width: rect.width,
+        left: rect.left,
+        right: rect.right,
+        top: rect.top,
+      };
+    }),
+  );
+
+  // 相邻 inline-block 之间由父级 letter-spacing 产生的盒外间距不计入 getBoundingClientRect().width，
+  // 必须补进前一个 fragment 的步长 stride，否则后续 offset 小于真实排版位置、且段间 travel 与 offset 错位。
+  // 跨 <br> 或视觉折行时保持一维累计（间距记 0），保证 offset 与逐段累加的 travel 严格闭环。
+  const flat = measured.flat();
+  let cursor = 0;
+  const steps = flat.map((item, index) => {
+    const next = flat[index + 1];
+    let trailingGap = 0;
+    if (
+      next &&
+      Number.isFinite(item.left) &&
+      Number.isFinite(item.top) &&
+      Number.isFinite(next.left) &&
+      Number.isFinite(next.top) &&
+      Math.abs(next.top - item.top) < 1
+    ) {
+      const itemRight = Number.isFinite(item.right) ? item.right : item.left + item.width;
+      if (next.left >= itemRight - 0.5) {
+        trailingGap = Math.max(0, next.left - itemRight);
+      }
+    }
+    const stride = item.width + trailingGap;
+    const step = { offset: cursor, stride };
+    cursor += stride;
+    return step;
+  });
+
+  let stepIndex = 0;
+  segmentLayouts = measured.map((items) => {
+    let span = 0;
+    const fragments = items.map((item) => {
+      const step = steps[stepIndex];
+      stepIndex += 1;
+      span += step.stride;
+      return {
+        width: item.width,
+        offset: step.offset,
+        box: item.box,
+        fill: item.box.querySelector<HTMLElement>('.ktv-line-fill')!,
+      };
+    });
+    return { span, fragments };
+  });
 };
 
 const applyProgress = (timelineMs: number) => {
   // 对齐 Next LyricLine::revealDistance 整句连续前沿语义，并适配 CSS `edge ± fade/2` 蒙版：
-  // 整句首尾各延伸 0.5*fade（总行程 totalWidth + fade），零起唱死区且字间共享同一连续前沿。
+  // 整句首尾各延伸 0.5*fade（总行程 totalSpan + fade），零起唱死区且字间共享同一连续前沿。
   const fade = Math.max(1, stackFontSize * 1.2 * wordFadeWidth.value);
   const segments = currentSegments.value;
   const segCount = segments.length;
   let revealDistance = -0.5 * fade;
-  const segmentProgresses: number[] = new Array(segCount);
 
   for (let i = 0; i < segCount; i += 1) {
     const { startTime: start, endTime: end } = segments[i];
     const progress =
       timelineMs >= end ? 1 : timelineMs <= start ? 0 : (timelineMs - start) / (end - start);
-    segmentProgresses[i] = progress;
     const layout = segmentLayouts[i];
     if (!layout) continue;
-    const travel =
-      layout.width + (i === 0 ? 0.5 * fade : 0) + (i === segCount - 1 ? 0.5 * fade : 0);
+    const travel = layout.span + (i === 0 ? 0.5 * fade : 0) + (i === segCount - 1 ? 0.5 * fade : 0);
     revealDistance += travel * progress;
   }
 
-  for (let i = 0; i < segCount; i += 1) {
-    const layout = segmentLayouts[i];
-    if (!layout) continue;
-    let remaining = layout.width * segmentProgresses[i];
+  // 只写真实驱动渐变蒙版的 CSS 变量（--ktv-mask-edge / --ktv-mask-half），不再逐帧写死变量。
+  for (const layout of segmentLayouts) {
     for (const fragment of layout.fragments) {
-      // 一个时间片可能包含多字、多空格或跨行：按真实排版宽度填充，而非按字数估宽。
-      const filled = fragment.width > 0 ? Math.min(1, Math.max(0, remaining / fragment.width)) : 0;
-      fragment.fill.style.setProperty('--ktv-progress', `${(filled * 100).toFixed(2)}%`);
-      if (fragment.width > 0) {
-        const edge = revealDistance - fragment.offset;
-        fragment.fill.style.setProperty(
-          '--ktv-mask-edge',
-          `${((edge / fragment.width) * 100).toFixed(2)}%`,
-        );
-        fragment.fill.style.setProperty(
-          '--ktv-mask-half',
-          `${((fade / 2 / fragment.width) * 100).toFixed(2)}%`,
-        );
-      }
-      remaining -= fragment.width;
+      if (fragment.width <= 0) continue;
+      const edge = revealDistance - fragment.offset;
+      fragment.fill.style.setProperty(
+        '--ktv-mask-edge',
+        `${((edge / fragment.width) * 100).toFixed(2)}%`,
+      );
+      fragment.fill.style.setProperty(
+        '--ktv-mask-half',
+        `${((fade / 2 / fragment.width) * 100).toFixed(2)}%`,
+      );
     }
   }
 };

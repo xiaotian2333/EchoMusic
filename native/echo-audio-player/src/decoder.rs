@@ -426,6 +426,27 @@ impl DecoderData {
         announce_restart: bool,
         is_cancelled: impl Fn() -> bool,
     ) -> Result<u128, String> {
+        self.seek_and_measure_with(
+            position_secs,
+            announce_restart,
+            is_cancelled,
+            |reader, target, mode| reader.seek(target, mode),
+        )
+    }
+
+    fn seek_and_measure_with<F, E>(
+        &mut self,
+        position_secs: f64,
+        announce_restart: bool,
+        is_cancelled: impl Fn() -> bool,
+        mut perform_seek: F,
+    ) -> Result<u128, String>
+    where
+        F: FnMut(&mut AudioReader, Duration, SeekMode) -> Result<(), E>,
+        E: std::fmt::Display,
+    {
+        // 一旦进入定位流程（含入口即取消、seek 失败提前返回），都必须先丢弃旧位置的预解码首段。
+        self.primed_chunk = None;
         if is_cancelled() {
             return Err("decoder seek cancelled".to_string());
         }
@@ -436,31 +457,26 @@ impl DecoderData {
             .duration
             .is_some_and(|duration| seek_position_is_at_end(target, duration))
         {
-            self.primed_chunk = None;
             self.seeked_to_end = true;
             self.pending_playback_restart_position = None;
             return Ok(started.elapsed().as_millis());
         }
 
-        // 一旦开始定位，无论 seek 成功、失败还是取消，都必须丢弃旧位置的预解码首段。
-        self.primed_chunk = None;
         self.seeked_to_end = false;
-        self.reader
-            .seek(target, SeekMode::Accurate)
-            .or_else(|accurate_err| {
-                // Request cancellation is separate from the reader's temporary seek interrupt.
-                if is_cancelled() {
-                    return Err("decoder seek cancelled".to_string());
-                }
-                emit_decode_warning(format!(
-                    "accurate seek failed, falling back to coarse seek: {accurate_err}"
-                ));
-                self.reader.seek(target, SeekMode::Coarse).map_err(|coarse_err| {
-                    format!(
-                        "failed to seek decoder: accurate seek failed with {accurate_err}; coarse seek failed with {coarse_err}"
-                    )
-                })
-            })?;
+        perform_seek(&mut self.reader, target, SeekMode::Accurate).or_else(|accurate_err| {
+            // Request cancellation is separate from the reader's temporary seek interrupt.
+            if is_cancelled() {
+                return Err("decoder seek cancelled".to_string());
+            }
+            emit_decode_warning(format!(
+                "accurate seek failed, falling back to coarse seek: {accurate_err}"
+            ));
+            perform_seek(&mut self.reader, target, SeekMode::Coarse).map_err(|coarse_err| {
+                format!(
+                    "failed to seek decoder: accurate seek failed with {accurate_err}; coarse seek failed with {coarse_err}"
+                )
+            })
+        })?;
         if is_cancelled() {
             return Err("decoder seek cancelled".to_string());
         }
@@ -3308,67 +3324,116 @@ mod tests {
 
     #[test]
     fn seek_and_measure_clears_primed_chunk_when_seek_fails_or_cancels() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+        let _guard = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seed_primed = |decoder: &mut DecoderData| {
+            decoder.primed_chunk = Some(switch_test_chunk(0.0, 256));
+            decoder.pending_playback_restart_position = None;
+        };
 
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("vendor/ffmpeg-audio/crates/ffmpeg_audio/tests/assets/seek_test.aac");
-        let payload = std::fs::read(&path).expect("fixture aac should be readable");
-        let head = payload[..payload.len().min(8192)].to_vec();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = stop.clone();
-        let server = thread::spawn(move || {
-            let mut served_head = false;
-            // 首次请求返回足够解码首帧的前缀并伪报大长度；后续 Range seek 一律返回 500 触发 seek 失败。
-            while !server_stop.load(Ordering::Acquire) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                if server_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let mut req = [0u8; 1024];
-                let _ = stream.read(&mut req);
-                if !served_head {
-                    served_head = true;
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/aac\r\nContent-Length: 10000000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-                    );
-                    let _ = stream.write_all(&head);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-                let _ = stream.flush();
-            }
-        });
-
-        let mut decoder = DecoderData::open(
-            format!("http://{addr}/seek-fail.aac"),
-            None,
-            Some(48_000),
-            Arc::new(AtomicBool::new(false)),
-            PacketCacheOptions::default(),
-            &StreamOptions::default(),
-        )
-        .expect("loopback stream should open");
-        decoder.prime_stem().expect("首段可正常预解码");
-        assert!(decoder.primed_chunk.is_some());
-
+        // 1. 入口即取消：不触发底层 seek，也必须丢弃旧位置的 primed_chunk
+        let mut decoder = source_switch_decoder();
         decoder.duration = None;
-        let result = decoder.seek_and_measure(60.0, false, || false);
-        assert!(result.is_err(), "Range 请求失败时 seek 必须报错");
+        seed_primed(&mut decoder);
+        let mut seek_calls = Vec::new();
+        let cancelled = decoder.seek_and_measure_with(
+            60.0,
+            false,
+            || true,
+            |_, _, mode| {
+                seek_calls.push(matches!(mode, SeekMode::Accurate));
+                Ok::<(), String>(())
+            },
+        );
+        assert!(cancelled.unwrap_err().contains("cancelled"));
+        assert!(seek_calls.is_empty(), "入口已取消时不应再调用底层 seek");
         assert!(
             decoder.primed_chunk.is_none(),
-            "seek 失败提前返回时不能残留旧位置的 primed_chunk"
+            "入口取消时不能残留旧位置的 primed_chunk"
         );
-        drop(decoder);
-        stop.store(true, Ordering::Release);
-        let _ = std::net::TcpStream::connect(addr);
-        let _ = server.join();
+
+        // 2. accurate 与 coarse 均失败：提前 ? 返回时 primed_chunk 已清空，且错误包含两级失败原因
+        seed_primed(&mut decoder);
+        let mut modes = Vec::new();
+        let failed = decoder.seek_and_measure_with(
+            60.0,
+            true,
+            || false,
+            |_, _, mode| {
+                modes.push(matches!(mode, SeekMode::Accurate));
+                Err(if modes.len() == 1 {
+                    "mock accurate failed".to_string()
+                } else {
+                    "mock coarse failed".to_string()
+                })
+            },
+        );
+        let message = failed.unwrap_err();
+        assert!(message.contains("mock accurate failed") && message.contains("mock coarse failed"));
+        assert_eq!(modes, vec![true, false], "accurate 失败后应回退 coarse seek");
+        assert!(decoder.primed_chunk.is_none());
+        assert_eq!(decoder.pending_playback_restart_position, None);
+
+        // 3. accurate 失败且请求已取消：不再回退 coarse，按取消报错并清空 primed_chunk
+        seed_primed(&mut decoder);
+        let cancel_checks = std::cell::Cell::new(0);
+        let mut cancel_seek_count = 0;
+        let interrupted = decoder.seek_and_measure_with(
+            60.0,
+            false,
+            || {
+                cancel_checks.set(cancel_checks.get() + 1);
+                cancel_checks.get() > 1
+            },
+            |_, _, _| -> Result<(), String> {
+                cancel_seek_count += 1;
+                Err("mock interrupted".to_string())
+            },
+        );
+        assert!(interrupted.unwrap_err().contains("cancelled"));
+        assert_eq!(cancel_seek_count, 1, "请求取消时不应继续 coarse seek");
+        assert!(decoder.primed_chunk.is_none());
+
+        // 4. accurate 失败、coarse 回退成功：正常完成且同样丢弃旧 primed_chunk
+        seed_primed(&mut decoder);
+        let mut fallback_modes = Vec::new();
+        let recovered = decoder.seek_and_measure_with(
+            60.0,
+            true,
+            || false,
+            |_, _, mode| {
+                let accurate = matches!(mode, SeekMode::Accurate);
+                fallback_modes.push(accurate);
+                if accurate {
+                    Err("mock accurate failed".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(recovered.is_ok());
+        assert_eq!(fallback_modes, vec![true, false]);
+        assert!(decoder.primed_chunk.is_none());
+        assert!(!decoder.seeked_to_end);
+
+        // 5. seek 到末尾分支：清空 primed_chunk 且不触发底层 seek
+        decoder.duration = Some(Duration::from_secs(100));
+        seed_primed(&mut decoder);
+        let mut end_seek_count = 0;
+        let to_end = decoder.seek_and_measure_with(
+            100.0,
+            false,
+            || false,
+            |_, _, _| -> Result<(), String> {
+                end_seek_count += 1;
+                Ok(())
+            },
+        );
+        assert!(to_end.is_ok());
+        assert_eq!(end_seek_count, 0);
+        assert!(decoder.seeked_to_end);
+        assert!(decoder.primed_chunk.is_none());
     }
 }
 

@@ -30,7 +30,7 @@ import {
 const { settings, patch } = useLyricSkin<LyricSkinConfigKtv>(
   HOST_SKIN_KEYS.ktv,
   LYRIC_SKIN_KTV_DEFAULTS,
-  validateKtvSettings,
+  { validate: validateKtvSettings },
 );
 const lyricStore = useLyricStore();
 const lyricIsDark = useLyricPageIsDark();

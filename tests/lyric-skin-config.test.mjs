@@ -343,6 +343,40 @@ test('useLyricSkin 持久化剔除默认值并兼容旧 __cover__ 配置读写',
   settingStore.lyricsPageSkinConfigs = {};
 });
 
+test('useLyricSkin options 对象同时支持 validate 与 preserveExtraFields', () => {
+  const useLyricSkin = loadUseLyricSkin();
+  settingStore.lyricsPageSkinConfigs = {};
+
+  const calls = [];
+  const validate = (values) => {
+    calls.push({ ...values });
+    if (values.fontScale < 0.8) return { errors: ['字号过小'] };
+    return true;
+  };
+
+  // 仅传 validate：校验失败不落盘，默认不透传额外字段
+  const strict = useLyricSkin('host:cover', config.LYRIC_TEXT_STYLE_DEFAULTS, { validate });
+  const rejected = strict.patch({ fontScale: 0.5 });
+  assert.equal(rejected.ok, false);
+  assert.deepEqual(rejected.errors, ['字号过小']);
+  assert.equal(settingStore.lyricsPageSkinConfigs['host:cover'], undefined);
+  assert.equal(strict.patch({ fontScale: 1.2, extraPrivate: 'dropped' }).ok, true);
+  assert.equal('extraPrivate' in strict.settings.value, false);
+
+  // 同时传 validate 与 preserveExtraFields：额外字段保留，patch 前 validate 能拿到合并后的完整视图
+  settingStore.lyricsPageSkinConfigs = { 'host:cover': { extraPrivate: 'kept' } };
+  const shared = useLyricSkin('host:cover', config.LYRIC_TEXT_STYLE_DEFAULTS, {
+    validate,
+    preserveExtraFields: true,
+  });
+  calls.length = 0;
+  assert.equal(shared.patch({ fontScale: 1.3 }).ok, true);
+  assert.equal(calls.at(-1).extraPrivate, 'kept');
+  assert.equal(shared.settings.value.extraPrivate, 'kept');
+  assert.equal(settingStore.lyricsPageSkinConfigs['host:cover'].extraPrivate, 'kept');
+  settingStore.lyricsPageSkinConfigs = {};
+});
+
 test('KTV 字色公共解析与全量字段校验', () => {
   assert.equal(config.resolveKtvPlayedColor('', '', ''), config.KTV_DEFAULT_PLAYED_COLOR);
   assert.equal(config.resolveKtvPlayedColor('', '#ff0000', '#ee0000'), '#ee0000');

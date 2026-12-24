@@ -458,6 +458,9 @@ const favoritedAlbums = computed(() =>
 // '1'、'0'（混合）和查不到的都按音乐专辑
 const albumCategories = ref<Record<string, '1' | '2'>>({});
 const albumCategoriesLoading = ref(false);
+// 首轮类别回查是否已落定（无待回查或回查结束均视为 true），避免专辑/有声徽标在回查后二次跳变
+const albumCategoriesSettled = ref(false);
+const albumsListLoaded = ref(false);
 let albumCategoriesGeneration = 0;
 
 type AlbumLike = { listCreateListid?: unknown; id?: unknown };
@@ -481,7 +484,10 @@ const fetchMissingAlbumCategories = async () => {
       ),
     );
   const ids = missingIds();
-  if (!ids.length) return;
+  if (!ids.length) {
+    albumCategoriesSettled.value = true;
+    return;
+  }
   albumCategoriesLoading.value = true;
   let fetched = false;
   try {
@@ -497,6 +503,7 @@ const fetchMissingAlbumCategories = async () => {
     // 换账号时 generation 已经变了，这里也要放开：否则 loading 一直挂着，
     // 新账号的收藏永远补查不到类别。
     albumCategoriesLoading.value = false;
+    if (generation === albumCategoriesGeneration) albumCategoriesSettled.value = true;
   }
   // 请求进行期间新收藏的专辑不在这次 ids 里：成功后再补一轮（失败不重试，
   // 等列表下次变化再触发，避免接口挂掉时空转）。
@@ -518,6 +525,13 @@ const audiobookAlbums = computed(() => favoritedAlbums.value.filter(isAudiobookA
 const musicAlbums = computed(() =>
   favoritedAlbums.value.filter((album) => !isAudiobookAlbum(album)),
 );
+// 专辑/有声徽标须等收藏列表拉取完成且首轮类别回查落定后再显示，防止先显 0 或归类跳变
+const albumsBadgeLoaded = computed(
+  () => albumsListLoaded.value && albumCategoriesSettled.value && !albumCategoriesLoading.value,
+);
+
+// 非歌曲页签统一口径：未加载完成或数量为 0 均传 undefined（保留槽宽、不冒灰底 0 徽章）。
+const tabBadgeCount = (loaded: boolean, count: number) => (loaded && count > 0 ? count : undefined);
 
 const filteredAlbums = computed(() => {
   const query = albumSearchQuery.value.trim().toLowerCase();
@@ -951,7 +965,10 @@ const refreshFavorites = async () => {
     }
     await playlistStore.fetchLikedPlaylistSongs();
   } finally {
-    if (generation === refreshGeneration) routeRefreshLoading.value = false;
+    if (generation === refreshGeneration) {
+      routeRefreshLoading.value = false;
+      albumsListLoaded.value = true;
+    }
   }
 };
 
@@ -1000,6 +1017,8 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
   accountGeneration += 1;
   albumCategoriesGeneration += 1;
   albumCategories.value = {};
+  albumCategoriesSettled.value = false;
+  albumsListLoaded.value = false;
   if (!loggedIn) {
     resetFollowed();
     resetVideos();
@@ -1179,7 +1198,7 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                         >歌手
                         <span class="count-slot"
                           ><Badge
-                            :count="followedLoaded ? followedSingers.length : undefined" /></span
+                            :count="tabBadgeCount(followedLoaded, followedSingers.length)" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="users">
@@ -1187,25 +1206,32 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
                         >用户
                         <span class="count-slot"
                           ><Badge
-                            :count="followedLoaded ? followedUsers.length : undefined" /></span
+                            :count="tabBadgeCount(followedLoaded, followedUsers.length)" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="albums">
                       <span class="badge-label"
-                        >专辑 <span class="count-slot"><Badge :count="musicAlbums.length" /></span
+                        >专辑
+                        <span class="count-slot"
+                          ><Badge
+                            :count="tabBadgeCount(albumsBadgeLoaded, musicAlbums.length)" /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="audiobooks">
                       <span class="badge-label"
                         >有声
-                        <span class="count-slot"><Badge :count="audiobookAlbums.length" /></span
+                        <span class="count-slot"
+                          ><Badge
+                            :count="
+                              tabBadgeCount(albumsBadgeLoaded, audiobookAlbums.length)
+                            " /></span
                       ></span>
                     </TabsTrigger>
                     <TabsTrigger value="videos">
                       <span class="badge-label"
                         >视频
                         <span class="count-slot"
-                          ><Badge :count="videosLoaded ? videosTotal : undefined" /></span
+                          ><Badge :count="tabBadgeCount(videosLoaded, videosTotal)" /></span
                       ></span>
                     </TabsTrigger>
                   </TabsList>

@@ -568,12 +568,26 @@ const resetClearDepartingSecondary = () => {
   }
   clearDepartingSecondary.value = false;
 };
+// TransitionGroup 的模板 ref 指向组件实例（根容器在 $el 上），也兼容直接暴露元素节点的场景。
+const resolveLyricTransitionContainer = (): Element | null => {
+  const target = lyricEffectScrollerRef.value as unknown as {
+    $el?: Element;
+    querySelector?: Element['querySelector'];
+  } | null;
+  if (!target) return null;
+  return typeof target.querySelector === 'function'
+    ? (target as unknown as Element)
+    : (target.$el ?? null);
+};
 const handleLyricAfterLeave = (element: Element) => {
   if (!clearDepartingSecondary.value) return;
   if (element.getAttribute('data-lyric-kind') !== 'secondary') return;
-  const container = element.parentElement;
+  // after-leave 回调前 Vue 已执行 hostRemove 将该节点移出 DOM，element.parentElement 恒为 null，
+  // 必须从 TransitionGroup 容器自身的引用查询是否还有其它正在离场的副歌词。
+  const container = resolveLyricTransitionContainer();
+  if (!container) return;
   if (
-    container?.querySelector(
+    container.querySelector(
       ".lyric-slide-leave-active[data-lyric-kind='secondary'], .lyric-slide-vertical-leave-active[data-lyric-kind='secondary']",
     )
   ) {

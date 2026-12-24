@@ -35,3 +35,50 @@ test('count slot style enforces minimum width and badge uses tabular numbers', (
   assert.match(rule[1], /flex-shrink:\s*0/);
   assert.match(css, /\.ui-badge,[\s\S]*?font-variant-numeric:\s*tabular-nums/);
 });
+
+test('non-song favorite tab badges share loaded and non-zero visibility rules', async () => {
+  const { transformSync } = await import('esbuild');
+  const source = normalize(read('../src/renderer/views/Favorites.vue'));
+  const match = source.match(/const tabBadgeCount =[\s\S]*?;\n/);
+  assert.ok(match, '应定义统一的 tabBadgeCount 规则');
+  const { code } = transformSync(match[0], { loader: 'ts' });
+  const tabBadgeCount = new Function(`${code}; return tabBadgeCount;`)();
+
+  assert.equal(tabBadgeCount(false, 0), undefined, '未加载时不显示 0');
+  assert.equal(tabBadgeCount(false, 12), undefined, '未加载时不提前显示误导数量');
+  assert.equal(tabBadgeCount(true, 0), undefined, '已加载但为 0 时不冒灰底 0 徽章');
+  assert.equal(tabBadgeCount(true, 12), 12, '已加载且非零时显示真实数量');
+
+  const tabsBlock = source.slice(source.indexOf('<TabsList'), source.indexOf('</TabsList>'));
+  assert.ok(tabsBlock.includes(':count="classificationSongs.length"'), '歌曲页签原有计数口径不变');
+  for (const call of [
+    'tabBadgeCount(followedLoaded, followedSingers.length)',
+    'tabBadgeCount(followedLoaded, followedUsers.length)',
+    'tabBadgeCount(albumsBadgeLoaded, musicAlbums.length)',
+    'tabBadgeCount(albumsBadgeLoaded, audiobookAlbums.length)',
+    'tabBadgeCount(videosLoaded, videosTotal)',
+  ]) {
+    assert.ok(tabsBlock.includes(call), `缺少统一页签计数绑定：${call}`);
+  }
+  assert.ok(!tabsBlock.includes(':count="musicAlbums.length"'));
+  assert.ok(!tabsBlock.includes(':count="audiobookAlbums.length"'));
+
+  // 专辑/有声的 loaded 必须等首轮类别回查落定，并在换账号时重置
+  assert.match(
+    source,
+    /albumsBadgeLoaded = computed\([\s\S]*?albumsListLoaded\.value[\s\S]*?albumCategoriesSettled\.value[\s\S]*?!albumCategoriesLoading\.value/,
+  );
+  assert.ok(
+    source.includes(
+      'if (generation === albumCategoriesGeneration) albumCategoriesSettled.value = true;',
+    ),
+  );
+  assert.ok(
+    source.includes('albumCategoriesSettled.value = false;\n  albumsListLoaded.value = false;'),
+  );
+  assert.ok(
+    source.includes(
+      'if (generation === refreshGeneration) {\n      routeRefreshLoading.value = false;\n      albumsListLoaded.value = true;',
+    ),
+  );
+});
