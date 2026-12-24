@@ -16,6 +16,7 @@ import {
 import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
 import './coverInteraction.css';
 import { useCoverInteraction } from './composables/useCoverInteraction';
+import CoverFrostedGlass from './CoverFrostedGlass.vue';
 
 const { currentTrack } = usePlayerControls();
 const playerStore = usePlayerStore();
@@ -81,6 +82,7 @@ const secondaryColor = computed(() =>
             :alt="currentTrack?.albumName || currentTrack?.name || '专辑封面'"
             class="cover-img"
           />
+          <CoverFrostedGlass />
         </div>
       </div>
       <div class="song-info">
