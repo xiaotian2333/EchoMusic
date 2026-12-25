@@ -54,8 +54,10 @@ interface SourceRange {
 }
 
 export interface MediaServerOptions {
-  /** LAN 绑定地址（选定网卡）。默认读取首个私有 IPv4。 */
+  /** LAN 绑定地址（选定网卡）。不传时每次启动按当前网卡动态选择私有 IPv4。 */
   bindHost?: string;
+  /** 动态解析绑定地址（网卡切换后重选），优先级高于 bindHost。 */
+  resolveBindHost?: () => string;
   port?: number;
   /** 单资源 token 长度字节数 */
   tokenBytes?: number;
@@ -337,7 +339,12 @@ export class MediaServer {
   private stopFlight: Promise<void> | null = null;
   private readonly activeResponses = new Map<string, Set<http.ServerResponse>>();
   private boundPort = 0;
-  private readonly bindHost: string;
+  private bindHost: string;
+  /** 已触发 EADDRNOTAVAIL 的地址，回退成功后不再反复重试它导致健康监听被重启。 */
+  private unavailableBindHost: string | null = null;
+  private readonly explicitBindHost: string | undefined;
+  private readonly resolveBindHost: (() => string) | undefined;
+  private readonly addressProvider: (() => string[]) | undefined;
 
   constructor(options: MediaServerOptions = {}) {
     this.tokenBytes = options.tokenBytes ?? 32;
@@ -345,7 +352,22 @@ export class MediaServer {
     this.log = options.log ?? (() => {});
     this.onUpstreamStatus = options.onUpstreamStatus;
     this.lookupProvider = options.lookupProvider;
-    this.bindHost = options.bindHost ?? pickLanIpv4(options.addressProvider);
+    this.explicitBindHost = options.bindHost;
+    this.resolveBindHost = options.resolveBindHost;
+    this.addressProvider = options.addressProvider;
+    this.bindHost = this.resolveTargetHost();
+  }
+
+  private resolveTargetHost(): string {
+    if (this.resolveBindHost) {
+      try {
+        const host = this.resolveBindHost();
+        if (host) return host;
+      } catch {
+        // 地址提供者异常时退回显式配置或当前网卡重选。
+      }
+    }
+    return this.explicitBindHost ?? pickLanIpv4(this.addressProvider);
   }
 
   get host(): string {
@@ -368,7 +390,41 @@ export class MediaServer {
   async start(port = 0): Promise<number> {
     if (this.stopFlight) await this.stopFlight;
     if (this.startFlight) return this.startFlight;
-    if (this.server) return this.boundPort;
+    const targetHost = this.resolveTargetHost();
+    if (
+      this.server &&
+      this.boundPort &&
+      (this.bindHost === targetHost || this.unavailableBindHost === targetHost)
+    ) {
+      return this.boundPort;
+    }
+    // 网卡切换后原绑定地址可能已不属于本机，需换绑当前局域网地址（保留已登记 token 映射）。
+    if (this.server) await this.closeListener();
+
+    this.bindHost = targetHost;
+    this.startFlight = (async () => {
+      try {
+        return await this.listenOnce(port, targetHost);
+      } catch (error) {
+        // 目标 IP 已不在本机（如切热点/换 Wi-Fi 后的旧地址）：按当前网卡重选一次兜底。
+        if ((error as NodeJS.ErrnoException)?.code !== 'EADDRNOTAVAIL') throw error;
+        this.unavailableBindHost = targetHost;
+        const fallbackHost = pickLanIpv4(this.addressProvider);
+        if (!fallbackHost || fallbackHost === targetHost) throw error;
+        this.log(
+          'warn',
+          `[MediaServer] 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），改用当前局域网地址 ${fallbackHost}`,
+        );
+        this.bindHost = fallbackHost;
+        return this.listenOnce(port, fallbackHost);
+      }
+    })().finally(() => {
+      this.startFlight = null;
+    });
+    return this.startFlight;
+  }
+
+  private listenOnce(port: number, host: string): Promise<number> {
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((error) => {
         // 音箱拉流常主动断开连接再换 Range 重拉（探测头尾/预读），ECONNRESET / aborted 属正常断开。
@@ -403,48 +459,55 @@ export class MediaServer {
     // 短 keep-alive：设备一般每次请求新连接；也让 stop() 不再被空闲连接拖住。
     server.keepAliveTimeout = 2000;
     server.headersTimeout = 10_000;
-    this.startFlight = new Promise<number>((resolve, reject) => {
-      const onError = (error: Error) => {
-        this.server = null;
-        this.boundPort = 0;
+    return new Promise<number>((resolve, reject) => {
+      const onError = (error: NodeJS.ErrnoException) => {
+        server.removeListener('listening', onListening);
+        if (this.server === server) {
+          this.server = null;
+          this.boundPort = 0;
+        }
+        server.close(() => {});
         reject(error);
       };
-      server.once('error', onError);
-      try {
-        server.listen(port, this.bindHost, () => {
-          server.removeListener('error', onError);
-          const address = server.address();
-          this.boundPort = typeof address === 'object' && address ? address.port : 0;
-          resolve(this.boundPort);
-        });
-      } catch (error) {
+      const onListening = () => {
         server.removeListener('error', onError);
-        onError(error as Error);
+        const address = server.address();
+        this.boundPort = typeof address === 'object' && address ? address.port : 0;
+        resolve(this.boundPort);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      try {
+        server.listen(port, host);
+      } catch (error) {
+        onError(error as NodeJS.ErrnoException);
       }
-    }).finally(() => {
-      this.startFlight = null;
     });
-    return this.startFlight;
+  }
+
+  private closeListener(): Promise<void> {
+    const server = this.server;
+    this.server = null;
+    this.boundPort = 0;
+    for (const responses of this.activeResponses.values()) {
+      for (const response of responses) response.destroy();
+    }
+    this.activeResponses.clear();
+    if (!server) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
   }
 
   async stop(): Promise<void> {
     if (this.stopFlight) return this.stopFlight;
     this.stopFlight = (async () => {
       await this.startFlight?.catch(() => undefined);
-      const server = this.server;
-      this.server = null;
-      this.boundPort = 0;
       this.tokens.clear();
       this.resources.clear();
-      for (const responses of this.activeResponses.values()) {
-        for (const response of responses) response.destroy();
-      }
-      this.activeResponses.clear();
-      if (!server) return;
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-      });
+      this.unavailableBindHost = null;
+      await this.closeListener();
     })().finally(() => {
       this.stopFlight = null;
     });

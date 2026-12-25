@@ -617,10 +617,11 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     const { ctx } = this;
     const media = ctx.deps.media;
     if (!media) throw new Error('媒体中转不可用');
+    // 每次都先确认中转监听在当前网卡地址上（网卡切换时自动换绑），再校验回环门禁。
+    await media.start(0);
     if (!ctx.deps.allowLoopbackRelay && media.host === '127.0.0.1') {
       throw new Error('没有可用的局域网地址，无法把音源中转给设备');
     }
-    if (!media.port) await media.start(0);
     if (ctx.shuttingDown || generation !== ctx.commands.current) return null;
     if (ctx.activeToken) media.revokeToken(ctx.activeToken);
     const registered = media.registerResource(

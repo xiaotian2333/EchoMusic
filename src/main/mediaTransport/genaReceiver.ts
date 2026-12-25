@@ -27,7 +27,10 @@ export interface GenaLastChange {
 }
 
 export interface GenaReceiverOptions {
-  bindHost: string;
+  /** 固定绑定地址；不传时配合 resolveBindHost 动态选择局域网地址。 */
+  bindHost?: string;
+  /** 动态解析绑定地址（网卡切换后重选），优先级高于 bindHost。 */
+  resolveBindHost?: () => string;
   /** 令牌参与回调路径，降低被无关请求撞中的概率。 */
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
   now?: () => number;
@@ -38,8 +41,14 @@ export interface GenaReceiverOptions {
 }
 
 export class GenaReceiver {
-  private readonly options: Required<Pick<GenaReceiverOptions, 'bindHost' | 'now'>> &
-    Pick<GenaReceiverOptions, 'log' | 'onLastChange' | 'onSubscriptionTimeout'>;
+  private readonly options: Required<Pick<GenaReceiverOptions, 'now'>> &
+    Pick<
+      GenaReceiverOptions,
+      'bindHost' | 'resolveBindHost' | 'log' | 'onLastChange' | 'onSubscriptionTimeout'
+    >;
+  private bindHost: string;
+  /** 已触发 EADDRNOTAVAIL 的地址，回退成功后不再反复重试它导致健康监听被重启。 */
+  private unavailableBindHost: string | null = null;
   private server: http.Server | null = null;
   private boundPort = 0;
   private startFlight: Promise<number> | null = null;
@@ -50,6 +59,19 @@ export class GenaReceiver {
   constructor(options: GenaReceiverOptions) {
     this.options = { ...options, now: options.now ?? Date.now };
     this.options.log = options.log ?? (() => {});
+    this.bindHost = this.resolveTargetHost();
+  }
+
+  private resolveTargetHost(): string {
+    if (this.options.resolveBindHost) {
+      try {
+        const host = this.options.resolveBindHost();
+        if (host) return host;
+      } catch {
+        // 地址提供者异常时退回固定配置或当前已选地址。
+      }
+    }
+    return this.options.bindHost || '127.0.0.1';
   }
 
   get port(): number {
@@ -70,7 +92,7 @@ export class GenaReceiver {
 
   /** 生成回调 URL。传入稳定 token 时，宿主可在订阅完成前 arm 它。 */
   callbackUrl(instance: string, token = this.randToken()): string {
-    return `http://${this.options.bindHost}:${this.boundPort}/gena/${instance}/${encodeURIComponent(token)}`;
+    return `http://${this.bindHost}:${this.boundPort}/gena/${instance}/${encodeURIComponent(token)}`;
   }
 
   private randToken(): string {
@@ -107,7 +129,36 @@ export class GenaReceiver {
   }
 
   private async startNow(port: number): Promise<number> {
-    if (this.server) return this.boundPort;
+    const targetHost = this.resolveTargetHost();
+    if (
+      this.server &&
+      this.boundPort &&
+      (this.bindHost === targetHost || this.unavailableBindHost === targetHost)
+    ) {
+      return this.boundPort;
+    }
+    // 网卡切换后原绑定地址可能已不属于本机，换绑当前地址并保留订阅授权表。
+    if (this.server) await this.closeListener();
+
+    try {
+      this.bindHost = targetHost;
+      return await this.listenOnce(port, targetHost);
+    } catch (error) {
+      // 固定 bindHost 或动态解析结果失效（EADDRNOTAVAIL）时，按最新解析结果再试一次。
+      if ((error as NodeJS.ErrnoException)?.code !== 'EADDRNOTAVAIL') throw error;
+      this.unavailableBindHost = targetHost;
+      const fallbackHost = this.options.resolveBindHost?.() || this.options.bindHost || '';
+      if (!fallbackHost || fallbackHost === targetHost) throw error;
+      this.options.log?.(
+        'warn',
+        `GENA 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），改用 ${fallbackHost}`,
+      );
+      this.bindHost = fallbackHost;
+      return this.listenOnce(port, fallbackHost);
+    }
+  }
+
+  private listenOnce(port: number, host: string): Promise<number> {
     const server = http.createServer((req, res) => {
       if ((req.method ?? '') !== 'POST' && (req.method ?? '') !== 'NOTIFY') {
         res.statusCode = 405;
@@ -133,35 +184,30 @@ export class GenaReceiver {
         // 尽力
       }
     });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (error: Error) => {
-          server.off('listening', onListening);
-          reject(error);
-        };
-        const onListening = () => {
-          server.off('error', onError);
-          resolve();
-        };
-        server.once('error', onError);
-        server.once('listening', onListening);
-        try {
-          server.listen(port, this.options.bindHost);
-        } catch (error) {
-          server.off('error', onError);
-          server.off('listening', onListening);
-          reject(error);
+    return new Promise<number>((resolve, reject) => {
+      const onError = (error: Error) => {
+        server.off('listening', onListening);
+        if (this.server === server) {
+          this.server = null;
+          this.boundPort = 0;
         }
-      });
-      const address = server.address();
-      this.boundPort = typeof address === 'object' && address ? address.port : 0;
-      return this.boundPort;
-    } catch (error) {
-      if (this.server === server) this.server = null;
-      this.boundPort = 0;
-      server.close();
-      throw error;
-    }
+        server.close(() => {});
+        reject(error);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        const address = server.address();
+        this.boundPort = typeof address === 'object' && address ? address.port : 0;
+        resolve(this.boundPort);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      try {
+        server.listen(port, host);
+      } catch (error) {
+        onError(error as Error);
+      }
+    });
   }
 
   stop(): Promise<void> {
@@ -175,8 +221,7 @@ export class GenaReceiver {
     return flight;
   }
 
-  private async stopNow(): Promise<void> {
-    await this.startFlight?.catch(() => undefined);
+  private async closeListener(): Promise<void> {
     const server = this.server;
     this.server = null;
     this.boundPort = 0;
@@ -185,6 +230,12 @@ export class GenaReceiver {
       server.close(() => resolve());
       server.closeAllConnections();
     });
+  }
+
+  private async stopNow(): Promise<void> {
+    await this.startFlight?.catch(() => undefined);
+    this.unavailableBindHost = null;
+    await this.closeListener();
   }
 
   private authorize(sid: string, token: string): SubscriptionGrant | null {

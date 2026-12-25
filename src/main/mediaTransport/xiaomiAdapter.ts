@@ -326,10 +326,11 @@ export class XiaomiBackend {
   private async registerProxyUrl(streamOffsetSec: number): Promise<string> {
     if (!this.source) throw new Error('音箱尚未设置音源');
     const media = this.deps.media;
+    // 每次都先确认中转监听在当前网卡地址上（网卡切换时自动换绑），再校验回环门禁。
+    await media.start(0);
     if (!this.deps.allowLoopbackRelay && media.host === '127.0.0.1') {
       throw new Error('没有可用的局域网地址，无法把音源中转给音箱');
     }
-    if (!media.port) await media.start(0);
 
     let startOffset = 0;
     if (streamOffsetSec > 0.5) {

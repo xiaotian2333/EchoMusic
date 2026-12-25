@@ -541,15 +541,15 @@ export function syncOutputScan(): void {
 
 export function initOutputRuntime(getController: () => PlayerController | null): void {
   if (shuttingDown || getOutputHost()) return;
-  const bindHost = pickLanIpv4();
+  // 不在启动时固化网卡 IP：切换 Wi-Fi / 热点后按当前网卡动态解析，避免旧 IP 触发 EADDRNOTAVAIL。
   const media = new MediaServer({
-    bindHost,
+    resolveBindHost: () => pickLanIpv4(),
     log: outputLog,
     lookupProvider: getDohLookup,
     onUpstreamStatus: (status) => getOutputHost()?.notifySourceStale(status),
   });
   const gena = new GenaReceiver({
-    bindHost,
+    resolveBindHost: () => pickLanIpv4(),
     log: outputLog,
     onLastChange: (_sid, change) => getOutputHost()?.ingestLastChange(change.raw),
   });
@@ -604,7 +604,7 @@ export function initOutputRuntime(getController: () => PlayerController | null):
   app.once('before-quit', () => {
     void shutdownOutputRuntime().catch((error) => log.warn('[Output] 退出清理失败:', error));
   });
-  log.info(`[Output] 发送会话已初始化，中转地址 ${bindHost}`);
+  log.info(`[Output] 发送会话已初始化，当前中转地址 ${pickLanIpv4()}`);
 }
 
 /** 先结束连接/会话，再关闭它可能仍在启动的 HTTP 与 GENA 接收器。 */

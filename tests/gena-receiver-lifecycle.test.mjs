@@ -326,3 +326,45 @@ test('aborted event uploads cannot publish partial state', async (t) => {
   await tick();
   assert.equal(events.length, 0);
 });
+
+test('GENA receiver rebinds callback host when resolveBindHost changes after a network switch', async (t) => {
+  let currentHost = '127.0.0.2';
+  const receiver = new GenaReceiver({ resolveBindHost: () => currentHost });
+  t.after(() => receiver.stop());
+  await receiver.start();
+  assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.2:${receiver.port}/`));
+
+  currentHost = '127.0.0.1';
+  await receiver.start();
+  assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${receiver.port}/`));
+});
+
+test('GENA receiver retries with a fresh resolved address when the previous one raises EADDRNOTAVAIL', async (t) => {
+  let currentHost = '192.0.2.55';
+  const receiver = new GenaReceiver({
+    resolveBindHost: () => currentHost,
+    log: () => {},
+  });
+  t.after(() => receiver.stop());
+  // 模拟旧网卡地址监听阶段失效：报错的同时当前可用地址已变为 127.0.0.1。
+  const originalListen = http.Server.prototype.listen;
+  http.Server.prototype.listen = function (port, host, ...rest) {
+    if (host === '192.0.2.55') {
+      currentHost = '127.0.0.1';
+      process.nextTick(() => {
+        const error = new Error('listen EADDRNOTAVAIL 192.0.2.55');
+        error.code = 'EADDRNOTAVAIL';
+        this.emit('error', error);
+      });
+      return this;
+    }
+    return originalListen.call(this, port, host, ...rest);
+  };
+  try {
+    const port = await receiver.start(0);
+    assert.ok(port > 0);
+    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+  } finally {
+    http.Server.prototype.listen = originalListen;
+  }
+});

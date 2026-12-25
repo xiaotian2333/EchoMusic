@@ -333,3 +333,37 @@ test('pickLanIpv4 picks the physical adapter by interface name', () => {
     os.networkInterfaces = original;
   }
 });
+
+test('MediaServer falls back to a current LAN address when bindHost is no longer on this machine', async (t) => {
+  // 192.0.2.0/24 为 TEST-NET-1 文档段，绝不会是本机网卡地址，真实触发 EADDRNOTAVAIL。
+  const relay = new MediaServer({ bindHost: '192.0.2.55', log: () => {} });
+  t.after(() => relay.stop());
+  const port = await relay.start(0);
+  assert.ok(port > 0);
+  assert.notEqual(relay.host, '192.0.2.55');
+  assert.ok(relay.urlBase.startsWith(`http://${relay.host}:${port}`));
+  // 换绑失败后再次 start 仍稳定复用，不残留坏掉的 server 句柄。
+  assert.equal(await relay.start(0), port);
+});
+
+test('MediaServer rebinds when resolveBindHost changes after a network switch', async (t) => {
+  let currentHost = '127.0.0.2';
+  const relay = new MediaServer({ resolveBindHost: () => currentHost, log: () => {} });
+  t.after(() => relay.stop());
+  await relay.start(0);
+  assert.equal(relay.host, '127.0.0.2');
+  const first = relay.registerResource(
+    { source: { kind: 'file', path: '/tmp/a.mp3' }, mime: 'audio/mpeg', length: 10 },
+    's1',
+  );
+  assert.ok(first.url.startsWith('http://127.0.0.2:'));
+
+  currentHost = '127.0.0.1';
+  await relay.start(0);
+  assert.equal(relay.host, '127.0.0.1');
+  const second = relay.registerResource(
+    { source: { kind: 'file', path: '/tmp/b.mp3' }, mime: 'audio/mpeg', length: 10 },
+    's1',
+  );
+  assert.ok(second.url.startsWith('http://127.0.0.1:'));
+});
