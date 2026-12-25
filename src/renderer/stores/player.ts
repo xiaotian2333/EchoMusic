@@ -90,6 +90,7 @@ import type { PlaybackSource, ResolvedAudioSource } from './player/types';
 import {
   buildMediaMeta,
   buildMediaState,
+  cleanUserErrorMessage,
   findTrackById,
   normalizeEffect,
   resolvePlaybackNotice,
@@ -1217,7 +1218,7 @@ export const usePlayerStore = defineStore(
               if (!result.ok) throw new Error(result.error);
             })
             .catch((error) => {
-              state.sleepTimer.error = error instanceof Error ? error.message : String(error);
+              state.sleepTimer.error = cleanUserErrorMessage(error, '定时操作失败，请稍后重试');
               toastStore.show(state.sleepTimer.error, 'danger', 8000);
             })
             .finally(() => {
