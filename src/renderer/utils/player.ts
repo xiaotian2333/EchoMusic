@@ -1049,6 +1049,12 @@ export class PlayerEngine {
     return next;
   }
 
+  /** 远端设备音量回报同步本地音量镜像：只更新数值，不发起 player:set-volume IPC，避免回声循环。 */
+  syncExternalVolume(value: number): number {
+    this.volumeValue = clamp(value, 0, 100);
+    return this.volumeValue;
+  }
+
   fadeTo(value: number, durationMs = 0): Promise<void> {
     const to = clamp(value, 0, 100);
     const from = this.volumeValue;

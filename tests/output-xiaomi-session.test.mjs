@@ -606,6 +606,53 @@ test('音箱端暂停后再在音箱端恢复播放，宿主与播放器状态�
   );
 });
 
+test('音箱端调节音量经轮询同步到会话快照；软件设音量带防滞后守卫并在守卫后恢复跟随', async (t) => {
+  const box = await harness(t, {
+    localPlaying: true,
+    localPath: `${origin}/vol-sync.mp3`,
+  });
+  await box.host.refresh();
+  assert.deepEqual(
+    await box.host.connect('mi-spk-1', undefined, {
+      url: `${origin}/vol-sync.mp3`,
+      mime: 'audio/mpeg',
+      durationMs: 180_000,
+    }),
+    { ok: true },
+  );
+
+  // 越过连接初始音量守卫（VOLUME_GUARD_MS = 1000ms）。
+  box.advance(2_000);
+  box.xiaomi.status = { ...box.xiaomi.status, status: 1, volume: 32 };
+  await box.host.pollOnce();
+  assert.equal(box.host.snapshot().volume, 32);
+
+  // 音箱端把音量从 32 调到 58：轮询应更新 deviceVolume 并推送带新音量的快照。
+  box.advance(2_000);
+  box.xiaomi.status = { ...box.xiaomi.status, volume: 58 };
+  await box.host.pollOnce();
+  assert.equal(box.host.deviceVolume, 58);
+  assert.equal(box.host.snapshot().volume, 58);
+  const published = box.outputEvents.filter((event) => event.type === 'session-changed').at(-1);
+  assert.equal(published?.payload?.snapshot?.volume, 58);
+
+  // 软件端设置音量为 75：立即更新 deviceVolume 并推送快照，守卫期内不被云端滞后旧值 58 打回。
+  await box.host.setVolume(75);
+  assert.equal(box.xiaomi.volumeCalls.at(-1), 75);
+  assert.equal(box.host.deviceVolume, 75);
+  assert.equal(box.host.snapshot().volume, 75);
+  box.advance(2_000);
+  await box.host.pollOnce();
+  assert.equal(box.host.deviceVolume, 75, '守卫期内云端滞后旧音量不得覆盖软件刚设的值');
+
+  // 守卫结束后音箱端又改成 62：恢复跟随音箱实际音量。
+  box.advance(2_000);
+  box.xiaomi.status = { ...box.xiaomi.status, volume: 62 };
+  await box.host.pollOnce();
+  assert.equal(box.host.deviceVolume, 62);
+  assert.equal(box.host.snapshot().volume, 62);
+});
+
 test('非白名单小米机型允许本地 FLAC 交接，白名单 L05B 跳过 FLAC 且所有机型跳过 OGG', async (t) => {
   const flacBox = await harness(t, {
     localPlaying: true,

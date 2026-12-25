@@ -477,8 +477,14 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
         playing: state.state === 'playing',
         activeToken: backend.activeToken,
       };
-      if (sample.volume != null && ctx.now() >= ctx.volumeGuardUntil) {
-        patch.deviceVolume = sample.volume;
+      if (
+        sample.volume != null &&
+        Number.isFinite(sample.volume) &&
+        ctx.now() >= ctx.volumeGuardUntil
+      ) {
+        const nextVolume = clampVolume(sample.volume);
+        patch.deviceVolume = nextVolume;
+        if (ctx.targetId) ctx.rememberVolume(ctx.targetId, nextVolume);
       }
       ctx.applyPlaybackState(patch);
       if (ctx.trackSeq > 0) {

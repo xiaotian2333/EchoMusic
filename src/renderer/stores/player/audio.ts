@@ -7,6 +7,9 @@ import { DEFAULT_PLAYER_VOLUME } from '../../../shared/playback';
 import { isXiaomiQualityAboveHigh } from '../../../shared/xiaomiCast';
 import { getPlaybackIsLoading } from './stateMachine';
 
+/** 软件内刚调过音量后的远端回报冷却期：期间忽略与本地不一致的旧回报，避免拖动滑块被旧快照回拉。 */
+const REMOTE_VOLUME_SYNC_COOLDOWN_MS = 1_500;
+
 export const createAudioManager = (
   state: PlayerState,
   engine: PlayerEngine,
@@ -36,9 +39,25 @@ export const createAudioManager = (
   const getRestoreVolume = () =>
     state.lastNonZeroVolume > 0 ? normalizeVolume(state.lastNonZeroVolume) : DEFAULT_PLAYER_VOLUME;
 
+  let lastLocalVolumeCommandAt = 0;
+
   const setVolume = (value: number) => {
+    lastLocalVolumeCommandAt = Date.now();
     state.volume = engine.setVolume(normalizeVolume(value, state.volume));
     rememberVolume();
+  };
+
+  /**
+   * 音箱端调节音量后由轮询快照同步到界面：只更新本地状态与引擎镜像，不回发 set-volume IPC（防回声循环）。
+   * 用户刚在软件内拖音量时，冷却期内的旧回报不回拉滑块；与当前值一致则视为确认。
+   */
+  const syncRemoteVolume = (value: number, now = Date.now()): boolean => {
+    const next = normalizeVolume(value, state.volume);
+    if (Math.round(next) === Math.round(state.volume)) return true;
+    if (now - lastLocalVolumeCommandAt < REMOTE_VOLUME_SYNC_COOLDOWN_MS) return false;
+    state.volume = engine.syncExternalVolume(next);
+    rememberVolume(next);
+    return true;
   };
 
   const adjustVolume = (delta: number) => {
@@ -212,6 +231,7 @@ export const createAudioManager = (
 
   return {
     setVolume,
+    syncRemoteVolume,
     adjustVolume,
     toggleMute,
     setPlaybackRate,

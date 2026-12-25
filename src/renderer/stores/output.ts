@@ -40,6 +40,7 @@ export interface OutputSessionView {
   displayName: string;
   state: string;
   actualFormat: string | null;
+  volume?: number | null;
   capabilities?: {
     dsp?: boolean;
     relayed?: boolean;

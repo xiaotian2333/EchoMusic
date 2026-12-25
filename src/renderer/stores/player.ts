@@ -1382,6 +1382,19 @@ export const usePlayerStore = defineStore(
         () => playbackManager.clearGaplessPreparedSource(),
         { flush: 'sync' },
       );
+      // 音箱端调节音量：主进程轮询更新 snapshot.volume 并推送快照，这里只回写本地音量状态（不回发 IPC 防回声）。
+      const unsubscribeXiaomiRemoteVolume = watch(
+        () => {
+          const snap = outputStore.snapshot;
+          return snap?.protocol === 'xiaomi' && typeof snap.volume === 'number'
+            ? snap.volume
+            : null;
+        },
+        (remoteVolume) => {
+          if (remoteVolume == null) return;
+          audioManager.syncRemoteVolume(remoteVolume);
+        },
+      );
       const unsubscribePendingSourceRefresh = watch(
         () =>
           state.pendingSettingRefresh &&
@@ -1510,6 +1523,7 @@ export const usePlayerStore = defineStore(
         unsubscribeSpatialAudio();
         unsubscribeGaplessQueueDecision();
         unsubscribeGaplessOutputProtocol();
+        unsubscribeXiaomiRemoteVolume();
         unsubscribePendingSourceRefresh();
         unsubscribeSettings();
       };

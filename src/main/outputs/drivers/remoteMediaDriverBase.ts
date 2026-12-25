@@ -7,6 +7,9 @@ import type { RemoteBackend, RemoteMediaDriver, SessionDriverContext } from './t
 import { clampVolume } from './driverUtils';
 import { SessionDriverBase } from './sessionDriverBase';
 
+/** 软件端设置远端音量后的守卫窗口：覆盖云端音量回报滞后，避免旧轮询把滑块打回去。 */
+const VOLUME_COMMAND_GUARD_MS = 3_000;
+
 export abstract class RemoteMediaDriverBase extends SessionDriverBase implements RemoteMediaDriver {
   abstract readonly backend: RemoteBackend | null;
   protected abstract readonly protocolLabel: string;
@@ -132,7 +135,11 @@ export abstract class RemoteMediaDriverBase extends SessionDriverBase implements
     }
     await backend.setVolume(clamped);
     if (generation !== ctx.commands.current) return;
-    ctx.applyPlaybackState({ deviceVolume: clamped, volumeGuardUntil: 0 });
+    ctx.applyPlaybackState({
+      deviceVolume: clamped,
+      volumeGuardUntil: ctx.now() + VOLUME_COMMAND_GUARD_MS,
+    });
     if (ctx.targetId) ctx.rememberVolume(ctx.targetId, clamped);
+    ctx.publish();
   }
 }
