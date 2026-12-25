@@ -13,6 +13,8 @@ export interface XiaomiDeviceInfo {
   name: string;
   hardware: string;
   model: string;
+  /** 音箱物理 MAC（MiNA device_list 的 mac 字段），用于判断音箱是否处于当前内网。 */
+  mac?: string | null;
 }
 
 /** 渲染层可见的登录状态：不包含 serviceToken / passToken / ssecurity。 */
@@ -60,7 +62,7 @@ export interface XiaomiCastPrefs {
   forceUrlApi: boolean;
   /** 播放时点亮音箱「正在播放」灯 / 封面（audio_type=MUSIC / type=1）。 */
   lightUp: boolean;
-  /** 音源投递方式：自动（公网直链优先）/ 公网直链 / 局域网中转。 */
+  /** 音源投递方式：自动（内网优先局域网中转，不在内网才转公网直链）/ 公网直链 / 局域网中转。 */
   deliveryMode: XiaomiDeliveryMode;
 }
 
@@ -231,6 +233,8 @@ export function chooseXiaomiDeliveryMode(input: {
   url: string;
   headers?: Record<string, string> | null;
   mode?: XiaomiDeliveryMode;
+  /** 音箱是否在本机局域网内：auto 下 true 优先局域网中转，false/未提供转公网直链。 */
+  speakerOnLan?: boolean;
 }): XiaomiDeliveryChoice {
   const mode = input.mode ?? 'auto';
   const rawUrl = String(input.url ?? '').trim();
@@ -257,10 +261,22 @@ export function chooseXiaomiDeliveryMode(input: {
   if (mode === 'relay') {
     return { kind: 'relay', reason: '已设置强制局域网中转' };
   }
+  if (mode === 'direct') {
+    return { kind: 'direct', url: rawUrl, reason: '已设置公网直链（异地模式）' };
+  }
+  if (input.speakerOnLan === true) {
+    return {
+      kind: 'relay',
+      reason: '检测到音箱处于同一局域网，自动优先局域网中转',
+    };
+  }
   return {
     kind: 'direct',
     url: rawUrl,
-    reason: mode === 'direct' ? '已设置公网直链（异地模式）' : '公网链接可直达，直投原始 URL',
+    reason:
+      input.speakerOnLan === false
+        ? '音箱不在当前局域网，自动转公网直链'
+        : '未确认音箱在局域网内，自动转公网直链',
   };
 }
 

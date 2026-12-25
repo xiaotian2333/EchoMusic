@@ -16,7 +16,7 @@ const modeHint = computed(() => {
   if (prefs.value.deliveryMode === 'direct') {
     return '公网直链（异地）：音箱直接拉取公网音频 URL，支持非局域网异地投放；此模式不支持拖动进度（需请求头/本地文件源会自动中转）。';
   }
-  return '自动：公网 MP3 直链直接交给音箱去拉（局域网与异地均适用）；本地文件、回环或需鉴权头的源自动走局域网中转。';
+  return '自动：先判断音箱是否处于当前内网，在内网优先走局域网中转（支持拖动进度）；不在内网时公网 MP3 直链转公网直链直达，本地文件、回环或需鉴权头的源仍走局域网中转。';
 });
 
 const modes: Array<{ value: XiaomiDeliveryMode; label: string }> = [

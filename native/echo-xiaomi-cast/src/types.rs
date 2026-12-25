@@ -51,6 +51,8 @@ pub struct XiaomiDeviceInfo {
     pub name: String,
     pub hardware: String,
     pub model: String,
+    /// 音箱物理 MAC（来自 MiNA device_list 的 mac 字段，用于本机局域网 ARP 匹配）。
+    pub mac: Option<String>,
 }
 
 #[napi(object)]

@@ -11,6 +11,7 @@ import type {
 } from '../../../shared/playbackOutput';
 import { XiaomiBackend } from '../../mediaTransport/xiaomiAdapter';
 import { isXiaomiNoFlacHardware, type XiaomiDeviceInfo } from '../../../shared/xiaomiCast';
+import { createSpeakerLanDetector, type SpeakerLanDetector } from '../xiaomiLanPresence';
 import { RemoteMediaDriverBase } from './remoteMediaDriverBase';
 import { OFFLINE_LIMIT, clampVolume, xiaomiTargetNote } from './driverUtils';
 import type {
@@ -35,6 +36,7 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
   private lastStatusLogAt = 0;
   private lastPublishedSeek = '';
   private lastPublishedRelayed: boolean | undefined = undefined;
+  private speakerLanDetector: SpeakerLanDetector | null = null;
 
   constructor(ctx: SessionDriverContext) {
     super(ctx);
@@ -80,6 +82,7 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
         hardware: device.hardware ?? '',
         model: device.model ?? '',
         miotDid: device.miotDid ?? '',
+        mac: device.mac ?? '',
       });
     }
     for (const id of [...this.targets.keys()]) {
@@ -186,7 +189,8 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     } else if (mode === 'relay') {
       deliveryText = '当前设置为局域网中转模式（音源将经本机局域网中转发送）';
     } else {
-      deliveryText = '公网音源优先公网直链发送，本地或受限音源经本机局域网中转发送';
+      deliveryText =
+        '自动模式：先判断音箱是否处于当前内网，在内网优先局域网中转，不在内网才转公网直链（本地或受限音源仍走中转）';
     }
     return `已连接小米音箱。${deliveryText}，本机音效不会作用在投放音频上`;
   }
@@ -274,6 +278,10 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     const backendBus = new EventEmitter();
     // 回调在 backend 构造完成后异步触发，闭包引用 backend 做实例隔离，杜绝旧 backend 污染新会话。
     const token = ctx.sessionToken;
+    this.speakerLanDetector = createSpeakerLanDetector({
+      getArpEntries: () => ctx.deps.xiaomi?.getLanArpEntries?.() ?? [],
+      log: (level, message) => ctx.log(level, message),
+    });
     const backend = new XiaomiBackend({
       targetId: target.targetId,
       hardware: target.hardware || target.model,
@@ -288,6 +296,15 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       allowLoopbackRelay: ctx.deps.allowLoopbackRelay,
       log: (level: 'info' | 'warn' | 'error', message: string) => ctx.log(level, message),
       getDeliveryMode: () => ctx.deps.xiaomiDeliveryMode?.() ?? 'auto',
+      isSpeakerOnLan: async () => {
+        if (!this.speakerLanDetector) return false;
+        const mac = this.targets.get(target.targetId)?.mac || target.mac || '';
+        const status = await this.speakerLanDetector({
+          deviceId: target.targetId,
+          mac,
+        });
+        return status.onLan;
+      },
       onPlaybackError: (message: string) => {
         if (token !== ctx.sessionToken || ctx.mode !== 'xiaomi' || backend !== this.backend) return;
         ctx.setDiagnostics(message);

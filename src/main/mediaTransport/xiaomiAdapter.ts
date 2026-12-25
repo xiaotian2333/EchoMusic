@@ -65,6 +65,7 @@ export interface XiaomiControlLike {
   stopFast(deviceId: string): Promise<void>;
   setVolume(deviceId: string, volume: number): Promise<void>;
   getPlayStatus(deviceId: string): Promise<XiaomiPlayStatusSample>;
+  getLanArpEntries?(): Array<{ ip: string; mac: string }>;
 }
 
 export interface XiaomiBackendDeps {
@@ -82,6 +83,8 @@ export interface XiaomiBackendDeps {
   onActiveTokenChange?: (token: string | null) => void;
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
   getDeliveryMode?: () => XiaomiDeliveryMode;
+  /** 检测当前目标音箱是否在本机局域网内（auto 投递模式先查内网再决定中转/直链）。 */
+  isSpeakerOnLan?: () => Promise<boolean>;
   onPlaybackError?: (message: string) => void;
 }
 
@@ -241,10 +244,29 @@ export class XiaomiBackend {
       this.contentLength = null;
       if (plan.mode === 'direct' && this.trackMeta.mime) this.mime = this.trackMeta.mime;
 
+      const deliveryMode = this.deps.getDeliveryMode?.() ?? 'auto';
+      // auto 且音源可直投时先检测音箱是否在本机内网：内网优先局域网中转，不在内网才转公网直链。
+      // 本地文件/回环/鉴权头源本来就只能走中转，无需为它们发组播探测。
+      const canDirect =
+        chooseXiaomiDeliveryMode({
+          url,
+          headers: this.trackMeta.headers,
+          mode: deliveryMode,
+        }).kind === 'direct';
+      let speakerOnLan: boolean | undefined;
+      if (deliveryMode === 'auto' && canDirect && this.deps.isSpeakerOnLan) {
+        try {
+          speakerOnLan = await this.deps.isSpeakerOnLan();
+        } catch {
+          speakerOnLan = false;
+        }
+        if (seq !== this.commandSeq) return null;
+      }
       const choice = chooseXiaomiDeliveryMode({
         url,
         headers: this.trackMeta.headers,
-        mode: this.deps.getDeliveryMode?.() ?? 'auto',
+        mode: deliveryMode,
+        speakerOnLan,
       });
       this.currentDeliveryKind = choice.kind;
       this.currentCapabilities = {

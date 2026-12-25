@@ -196,6 +196,8 @@ export interface XiaomiTarget {
   hardware: string;
   model: string;
   miotDid: string;
+  /** 音箱物理 MAC（用于内网 ARP 匹配）。 */
+  mac?: string;
 }
 
 export interface AirplayScanStats {

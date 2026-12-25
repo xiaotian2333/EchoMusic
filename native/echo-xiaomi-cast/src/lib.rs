@@ -10,6 +10,7 @@
 
 #![deny(unsafe_code)]
 
+mod arp;
 mod auth;
 mod catalog;
 mod control;
@@ -252,6 +253,12 @@ pub async fn clear_session() {
     }
     app.music_api_failed.lock().await.clear();
     app.qr_sessions.lock().await.clear();
+}
+
+/// 本机 ARP 邻居表（IPv4 → MAC），用于局域网音箱 MAC 匹配判定。
+#[napi]
+pub fn get_lan_arp_entries() -> Vec<arp::ArpEntry> {
+    arp::read_arp_entries()
 }
 
 #[napi]

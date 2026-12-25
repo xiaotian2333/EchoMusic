@@ -871,6 +871,113 @@ test('投递方式决策：公网链接直投公网 URL，内网回环/鉴权头
   );
 });
 
+test('投递方式决策 auto：内网音箱优先局域网中转，不在内网或未确认才转公网直链', () => {
+  const pub = 'https://cdn.example.com/track.mp3?sign=abc';
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({ url: pub, mode: 'auto', speakerOnLan: true }).kind,
+    'relay',
+  );
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({ url: pub, mode: 'auto', speakerOnLan: false }).kind,
+    'direct',
+  );
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({ url: pub, mode: 'auto' }).kind,
+    'direct',
+    '未提供内网判定结果时保守转公网直链',
+  );
+  // 内网标记只影响公网直链可用时的 auto 分流：强制模式与必中转源不受影响。
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({ url: pub, mode: 'direct', speakerOnLan: true }).kind,
+    'direct',
+  );
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({ url: pub, mode: 'relay', speakerOnLan: false }).kind,
+    'relay',
+  );
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({
+      url: pub,
+      headers: { Cookie: 'foo=bar' },
+      mode: 'auto',
+      speakerOnLan: true,
+    }).kind,
+    'relay',
+  );
+  assert.equal(
+    shared.chooseXiaomiDeliveryMode({ url: 'file:///D:/a.mp3', mode: 'auto', speakerOnLan: false })
+      .kind,
+    'relay',
+  );
+});
+
+test('XiaomiBackend auto 模式按 isSpeakerOnLan 在局域网中转与公网直链间切换，检测异常回退直链', async (t) => {
+  const publicUrl = 'http://fs.youthandroid2.kugou.com/20261225/abc/v3/hash/auto-lan.mp3?token=xyz';
+  const scenarios = [
+    { name: '内网音箱优先中转', onLan: async () => true, expectKind: 'relay' },
+    { name: '异地音箱转直链', onLan: async () => false, expectKind: 'direct' },
+    {
+      name: '检测异常回退直链',
+      onLan: async () => Promise.reject(new Error('probe failed')),
+      expectKind: 'direct',
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const { EventEmitter } = await import('node:events');
+    const pushedUrls = [];
+    const media = new MediaServer({ bindHost: '127.0.0.1', log: () => {} });
+    const backend = new XiaomiBackend({
+      targetId: 'spk-auto-lan',
+      hardware: 'LX04',
+      displayName: scenario.name,
+      routeEpoch: 1,
+      trackGeneration: 1,
+      media,
+      mediaSessionId: `xiaomi:auto-${scenario.expectKind}-${Math.random()}`,
+      bus: new EventEmitter(),
+      allowLoopbackRelay: true,
+      getDeliveryMode: () => 'auto',
+      isSpeakerOnLan: scenario.onLan,
+      control: {
+        available: true,
+        async listDevices() {
+          return [];
+        },
+        async playUrl(_id, url) {
+          pushedUrls.push(url);
+          return { ok: true, method: 'music' };
+        },
+        async pause() {
+          return { ok: true, outcome: 'paused' };
+        },
+        async resume() {},
+        async stop() {},
+        async stopFast() {},
+        async setVolume() {},
+        async getPlayStatus() {
+          return { status: 1, positionSec: 0, durationSec: 180, positionReported: false };
+        },
+      },
+    });
+    t.after(async () => {
+      await media.stop();
+    });
+
+    await backend.setTrackMeta({ durationMs: 180_000 });
+    await backend.load(publicUrl);
+    assert.equal(backend.deliveryKind, scenario.expectKind, `${scenario.name} 的投递方式不符`);
+    assert.equal(backend.seekCapability, scenario.expectKind === 'relay' ? 'by-time' : 'none');
+    assert.equal(pushedUrls.length, 1);
+    if (scenario.expectKind === 'direct') {
+      assert.equal(pushedUrls[0], publicUrl, '不在内网应直接下发原始公网 URL');
+    } else {
+      assert.ok(pushedUrls[0].startsWith('http://127.0.0.1:'), '在内网应下发本机中转 URL');
+      assert.notEqual(pushedUrls[0], publicUrl);
+    }
+  }
+});
+
 test('公网直链模式直接推原始公网 URL 给音箱（不经本机中转），并拒绝无偏移入口的 seek', async (t) => {
   const { EventEmitter } = await import('node:events');
   const playCalls = [];

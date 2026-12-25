@@ -418,12 +418,19 @@ pub async fn list_devices(state: &AppState) -> Result<Vec<XiaomiDeviceInfo>, Str
                     model.clone()
                 };
             }
+            let mac_raw = value_as_string(item.get("mac"));
+            let mac = if mac_raw.trim().is_empty() {
+                None
+            } else {
+                Some(mac_raw)
+            };
             out.push(XiaomiDeviceInfo {
                 device_id,
                 miot_did: value_as_string(item.get("miotDID")),
                 name,
                 hardware: value_as_string(item.get("hardware")),
                 model,
+                mac,
             });
         }
     }

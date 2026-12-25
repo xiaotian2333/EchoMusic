@@ -64,6 +64,8 @@ export interface XiaomiNativeAddon extends NativeLogCapableAddon {
   hasSessionCredentials(): boolean;
   clearSession(): Promise<void>;
   listDevices(): Promise<XiaomiDeviceInfo[]>;
+  /** 可选：旧版未重建二进制可能无此导出，运行时按 typeof 检查后调用。 */
+  getLanArpEntries?(): Array<{ ip: string; mac: string }>;
   playUrl(
     deviceId: string,
     url: string,
@@ -481,6 +483,16 @@ export class XiaomiRuntime implements XiaomiControlLike {
     const native = this.native;
     if (!native || !this.loggedIn) return [];
     return this.withControlCall(() => native.listDevices());
+  }
+
+  getLanArpEntries(): Array<{ ip: string; mac: string }> {
+    const native = this.native;
+    if (!native || typeof native.getLanArpEntries !== 'function') return [];
+    try {
+      return native.getLanArpEntries() ?? [];
+    } catch {
+      return [];
+    }
   }
 
   async playUrl(
