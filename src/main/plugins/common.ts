@@ -17,7 +17,7 @@ export const DEFAULT_PLUGIN_MARKETPLACE_SOURCE_URL =
   'https://github.com/hoowhoami/EchoMusicPlugins';
 export const DEFAULT_PLUGIN_MARKETPLACE_SOURCE_ID = 'github:hoowhoami/echomusicplugins';
 export const DEFAULT_PLUGIN_MARKETPLACE_STATS_API_URL =
-  'https://echomusic-plugin-marketplace.echomusic.ccwu.cc';
+  'https://echomusic-plugins.onedayx.com';
 
 export const PLUGIN_IMAGE_EXTENSIONS = new Set([
   '.apng',
