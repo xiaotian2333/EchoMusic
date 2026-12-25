@@ -553,6 +553,59 @@ test('小米直链交接携带 120s 起点后切中转文件从 0 起播；暂�
   assert.equal(pausedBox.host.snapshot().state, 'paused');
 });
 
+test('音箱端暂停后再在音箱端恢复播放，宿主与播放器状态同步回到播放中', async (t) => {
+  const box = await harness(t, {
+    localPlaying: true,
+    localPath: `${origin}/ext-pause.mp3`,
+    localTimePos: 0,
+  });
+  await box.host.refresh();
+  assert.deepEqual(
+    await box.host.connect('mi-spk-1', undefined, {
+      url: `${origin}/ext-pause.mp3`,
+      mime: 'audio/mpeg',
+      durationMs: 180_000,
+    }),
+    { ok: true },
+  );
+  assert.equal(box.host.playing, true);
+
+  // 起播确认并越过 2s 指令保护窗。
+  box.advance(5_000);
+  box.xiaomi.status = {
+    status: 1,
+    volume: 30,
+    positionSec: 5,
+    durationSec: 180,
+    positionReported: true,
+  };
+  await box.host.pollOnce();
+  assert.equal(box.host.playing, true);
+
+  // 音箱端暂停（status=2）。
+  box.advance(3_000);
+  box.xiaomi.status = { ...box.xiaomi.status, status: 2, positionSec: 8 };
+  await box.host.pollOnce();
+  assert.equal(box.host.playing, false);
+  assert.equal(box.host.snapshot().state, 'paused');
+
+  // 音箱端恢复播放（status=1）：此前会卡在 PAUSED_PLAYBACK，修复后应同步回 playing。
+  box.advance(10_000);
+  box.xiaomi.status = { ...box.xiaomi.status, status: 1, positionSec: 15, positionReported: true };
+  await box.host.pollOnce();
+  assert.equal(box.host.playing, true);
+  assert.equal(box.host.snapshot().state, 'playing');
+  assert.ok(
+    box.host.position >= 15 && box.host.position < 16,
+    `恢复后进度应跟随音箱，实际 ${box.host.position}`,
+  );
+  const lastStateEvent = box.player.filter(([name]) => name === 'state-change').at(-1);
+  assert.ok(
+    lastStateEvent && lastStateEvent[1].playing === true,
+    '应广播 playing=true 的 state-change',
+  );
+});
+
 test('非白名单小米机型允许本地 FLAC 交接，白名单 L05B 跳过 FLAC 且所有机型跳过 OGG', async (t) => {
   const flacBox = await harness(t, {
     localPlaying: true,

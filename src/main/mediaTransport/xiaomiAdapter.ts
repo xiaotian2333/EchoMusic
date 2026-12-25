@@ -657,6 +657,45 @@ export class XiaomiBackend {
     }
 
     if (this.lastKnownState !== 'PLAYING') {
+      // 7) 外部恢复播放（音箱按键/语音/其他控制端从暂停恢复）：音箱回报播放中(status=1)时同步回播放态。
+      // 与外部暂停对称加保护：本机播控指令刚下发的 2 秒保护窗内、指令在途、起播确认中或已触发 EOF 收尾时不抢状态，
+      // 避免暂停交接后云端短暂滞后回报 status=1 把 UI 误翻回播放。
+      if (
+        sample.status === 1 &&
+        this.pendingCommand === 'none' &&
+        !this.confirmPending &&
+        !this.endingHandled &&
+        now - this.lastStateCommandAt > 2_000
+      ) {
+        const streamPos = Number.isFinite(sample.positionSec) ? Math.max(0, sample.positionSec) : 0;
+        const resumePosition =
+          sample.positionReported && streamPos > 0.5
+            ? this.streamOffsetSec + streamPos
+            : this.currentPositionSec();
+        if (this.durationSec == null || resumePosition < this.durationSec - END_GRACE_SEC) {
+          this.basePositionSec = resumePosition;
+          this.lastKnownPositionSec = resumePosition;
+          this.positionUpdatedAt = now;
+          this.playStartedAt = now;
+          this.speakerPos = resumePosition;
+          this.speakerPosAt = now;
+          this.speakerPosTrusted = sample.positionReported && streamPos > 0.5;
+          this.posMissStreak = 0;
+          this.stoppedStreak = 0;
+          this.lastStreamPosSec = sample.positionReported ? streamPos : null;
+          this.lastKnownState = 'PLAYING';
+          this.intentPlaying = true;
+          this.pausedHardStop = false;
+          if (this.lastClassification.kind === 'eof') {
+            this.lastClassification = { kind: 'user-stop', proceed: false };
+          }
+          this.deps.log?.(
+            'info',
+            `小米音箱外部恢复播放：同步为播放状态，位置 ${resumePosition.toFixed(1)}s`,
+          );
+          return;
+        }
+      }
       this.lastStreamPosSec = null;
       this.lastKnownPositionSec = this.currentPositionSec();
       this.positionUpdatedAt = now;

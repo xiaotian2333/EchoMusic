@@ -629,6 +629,60 @@ test('暂停软生效用 resume 恢复；硬停后从原位置重推 URL 续播�
   assert.ok(Math.abs(state.positionSec - 30) < 0.5);
 });
 
+test('音箱端外部暂停后再次在音箱端恢复播放，本地状态、进度锚点与 seek 意图同步恢复', async (t) => {
+  const { backend, sourceUrl, advance, playCalls } = await setupBackend(t);
+  await backend.setTrackMeta({ durationMs: 180_000 });
+  await backend.load(sourceUrl);
+
+  // 起播确认并推进到 3s。
+  advance(3_000);
+  backend.observeStatus({ status: 1, positionSec: 3, durationSec: 180, positionReported: true });
+  assert.equal((await backend.getState()).state, 'playing');
+
+  // 音箱端暂停（status=2）再经过 5s，位置基线停在约 8s。
+  advance(5_000);
+  backend.observeStatus({ status: 2, positionSec: 8, durationSec: 180, positionReported: true });
+  const paused = await backend.getState();
+  assert.equal(paused.state, 'paused');
+  assert.ok(
+    Math.abs(paused.positionSec - 8) < 0.5,
+    `暂停位置应在 8s 附近，实际 ${paused.positionSec}`,
+  );
+
+  // 暂停 10s 后在音箱端恢复播放（status=1）：应回到 PLAYING 并采用音箱上报的 15s 作为锚点。
+  advance(10_000);
+  backend.observeStatus({ status: 1, positionSec: 15, durationSec: 180, positionReported: true });
+  const resumed = await backend.getState();
+  assert.equal(resumed.state, 'playing');
+  assert.ok(
+    resumed.positionSec >= 15 && resumed.positionSec < 15.2,
+    `恢复后进度应锚定 15s，实际 ${resumed.positionSec}`,
+  );
+
+  // intentPlaying 同步恢复后，软件端 seek 重推 URL 不得再把音箱按回暂停。
+  await backend.seek(40);
+  const afterSeek = await backend.getState();
+  assert.equal(afterSeek.state, 'playing');
+  assert.ok(Math.abs(afterSeek.positionSec - 40) < 0.5);
+  assert.equal(playCalls.length, 2);
+
+  // 连续在音箱端暂停/恢复第二轮（恒报 0 位置固件退回暂停前基线插值）也能恢复。
+  // seek 重推后先由音箱回报一次 status=1 清除起播确认态，再模拟音箱端暂停。
+  advance(1_000);
+  backend.observeStatus({ status: 1, positionSec: 1, durationSec: 180, positionReported: false });
+  advance(4_000);
+  backend.observeStatus({ status: 2, positionSec: 0, durationSec: 180, positionReported: false });
+  assert.equal((await backend.getState()).state, 'paused');
+  advance(6_000);
+  backend.observeStatus({ status: 1, positionSec: 0, durationSec: 180, positionReported: false });
+  const resumedNoPos = await backend.getState();
+  assert.equal(resumedNoPos.state, 'playing');
+  assert.ok(
+    Math.abs(resumedNoPos.positionSec - 45) < 0.5,
+    `无位置上报时应从暂停位置续推，实际 ${resumedNoPos.positionSec}`,
+  );
+});
+
 test('曲末位置回绕只触发一次 EOF 并先下发 stopFast；用户主动停止不触发 EOF', async (t) => {
   const { backend, control, ended, sourceUrl, advance } = await setupBackend(t);
   await backend.setTrackMeta({ durationMs: 180_000 });
