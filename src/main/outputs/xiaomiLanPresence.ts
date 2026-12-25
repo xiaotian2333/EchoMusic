@@ -5,7 +5,8 @@
  * （手机热点/家用路由器网段重叠时不可靠）：
  * 1. 云端 device_list 提供音箱物理 `mac`；
  * 2. 本机局域网发送 SSDP M-SEARCH（约 800ms），邻居音箱回包既暴露当前内网 IP，也会刷新 Windows ARP 缓存；
- * 3. 读取本机原生 ARP 表（GetIpNetTable2），匹配 MAC 且 IP 落在本机物理网卡私网子网内的条目。
+ * 3. 读取本机原生 ARP 表（Windows GetIpNetTable2 / macOS sysctl / Linux /proc/net/arp），
+ *    匹配 MAC 且 IP 落在本机物理网卡私网子网内的条目。
  *
  * 未匹配到（异地音箱、未开启局域网响应或旧原生二进制无 ARP 导出）一律按「不在内网」处理，
  * 自动模式据此回退公网直链，保证异地仍能正常出声。
