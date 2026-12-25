@@ -117,8 +117,8 @@ export function parsePassTokenInput(input: {
   const userId = explicitUid || cookieUid;
 
   if (!passToken) return { ok: false, error: '未能从 Cookie 中解析出 passToken' };
-  if (/[\x00-\x1f\x7f]/.test(passToken)) {
-    return { ok: false, error: 'passToken 不能包含换行或控制字符，请检查后重试' };
+  if (/[\x00-\x1f\x7f;]/.test(passToken)) {
+    return { ok: false, error: 'passToken 不能包含分号、换行或控制字符，请检查后重试' };
   }
   if (!userId)
     return { ok: false, error: '请同时填写小米 userId，或直接粘贴包含 userId 的 Cookie' };
@@ -287,4 +287,31 @@ export function isXiaomiNoFlacHardware(hardware?: string | null): boolean {
 
 export function isXiaomiQualityAboveHigh(quality: string): boolean {
   return (ABOVE_HIGH_QUALITY_VALUES as readonly string[]).includes(quality);
+}
+
+export interface XiaomiQualityCandidate {
+  /** 传给取址接口的 quality 参数。 */
+  quality: 'flac' | '320' | '128';
+  /** flac：先尝试 FLAC 容器（若上游实际回 MP3 也接受并标记为 320）；mp3：严格只要 MP3。 */
+  format: 'flac' | 'mp3';
+}
+
+/**
+ * 小米音箱统一音质候选序列（交接预解析 output.ts 与正常切歌 resolver.ts 共用同一口径）：
+ * - 封锁机型（lockedMp3=true）：仅允许 MP3，按偏好映射 320/128；
+ * - 非封锁机型且偏好高于 320（flac / high / viper_*）：优先尝试 FLAC，未命中再回退 320/128 MP3；
+ * - 非封锁机型其余偏好（如 320 / 128）：保持原偏好对应的 MP3 候选，不强行抬升码率。
+ */
+export function xiaomiQualityCandidates(
+  preferred?: string | null,
+  lockedMp3 = false,
+): XiaomiQualityCandidate[] {
+  const mp3List = xiaomiMp3QualityCandidates(preferred).map((quality): XiaomiQualityCandidate => ({
+    quality,
+    format: 'mp3',
+  }));
+  if (!lockedMp3 && preferred && isXiaomiQualityAboveHigh(preferred)) {
+    return [{ quality: 'flac', format: 'flac' }, ...mp3List];
+  }
+  return mp3List;
 }

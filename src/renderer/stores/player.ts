@@ -1375,6 +1375,13 @@ export const usePlayerStore = defineStore(
         () => playbackManager.clearGaplessPreparedSource(),
         { flush: 'sync' },
       );
+      // 输出协议切换后立即清理本地无缝预准备（含 timedOutGaplessPrepareKey），
+      // 覆盖主进程已切 ownsTransport 但渲染层尚未收到 session-changed 的窗口。
+      const unsubscribeGaplessOutputProtocol = watch(
+        () => outputStore.snapshot?.protocol ?? 'local',
+        () => playbackManager.clearGaplessPreparedSource(),
+        { flush: 'sync' },
+      );
       const unsubscribePendingSourceRefresh = watch(
         () =>
           state.pendingSettingRefresh &&
@@ -1502,6 +1509,7 @@ export const usePlayerStore = defineStore(
         unsubscribeTrackTransition();
         unsubscribeSpatialAudio();
         unsubscribeGaplessQueueDecision();
+        unsubscribeGaplessOutputProtocol();
         unsubscribePendingSourceRefresh();
         unsubscribeSettings();
       };

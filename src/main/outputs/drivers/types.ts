@@ -224,10 +224,61 @@ export interface DriverStatePayload {
   generation: number;
 }
 
+/** 会话播放/音量字段的局部更新补丁：只写入显式传入且非 undefined 的字段。 */
+export interface SessionPlaybackPatch {
+  playing?: boolean;
+  position?: number;
+  duration?: number;
+  trackSeq?: number;
+  playerTrackSeq?: number;
+  originalUrl?: string;
+  activeToken?: string | null;
+  takenOver?: boolean;
+  sourceStale?: boolean;
+  deviceVolume?: number | null;
+  savedLocalVolume?: number | null;
+  volumeGuardUntil?: number;
+  offlineStreak?: number;
+}
+
+/** 新建协议会话时的初始化参数（纪元递增与公共会话标志重置统一在宿主侧完成）。 */
+export interface BeginRouteSessionInput {
+  mode: Exclude<RouteMode, 'local'>;
+  targetId: string;
+  targetName: string;
+  volume: number | null;
+  savedLocalVolume?: number | null;
+  withMediaSession?: boolean;
+  volumeGuard?: boolean;
+}
+
+/**
+ * 协议会话驱动的统一生命周期与能力契约。
+ * OutputHost 通过统一钩子（onShutdown/onLoseLink/onPublished 等）驱动生命周期，
+ * 不再在 snapshot/publish/loseLinkBody/shutdown 中点名具体驱动类。
+ */
+export interface SessionProtocolDriver {
+  readonly protocol: RouteMode;
+  readonly scanningActive: boolean;
+  readonly actualFormat: string | null;
+  readonly seekCapability: OutputCapability['seek'];
+  readonly relayedSupported: boolean;
+  stopTimers(): void;
+  stopSession(): Promise<void>;
+  onPublished(): void;
+  onLoseLink(): Promise<void>;
+  onShutdown(): void;
+  /** 为指定发起协议的搜索提供空结果诊断；与自身无关时返回 null。 */
+  diagnosticsOnEmptyScan(requester: RouteMode): string | null;
+}
+
 /**
  * 协议驱动访问宿主共享会话状态与路由原语的上下文端口。
- * 由 OutputHost 自身实现并在构造驱动时注入：驱动只通过该接口读写共享会话字段、
- * 请求事件广播与断链/停止，不直接 import 或引用 OutputHost 类，从而保证单一状态源。
+ * 由 OutputHost 自身实现并在构造驱动时注入。
+ * 封装约束：
+ * - 所有会话状态字段均为 readonly，驱动不得直接赋值，也不能跨协议泄漏专有查询方法；
+ * - 状态变更通过语义方法（beginRouteSession / applyPlaybackState / setDiagnostics 等）收口，
+ *   宿主内部仍可在类内直接维护字段以兼容快照与测试读取。
  */
 export interface SessionDriverContext {
   readonly deps: OutputHostDeps;
@@ -238,30 +289,29 @@ export interface SessionDriverContext {
 
   readonly wantsScan: boolean;
   readonly airplayActive: boolean;
-  mode: RouteMode;
-  browsing: boolean;
-  link: 'up' | 'lost';
-  targetId: string | null;
-  targetName: string;
-  playing: boolean;
-  position: number;
-  duration: number;
-  trackSeq: number;
-  playerTrackSeq: number;
-  deviceVolume: number | null;
-  savedLocalVolume: number | null;
-  volumeGuardUntil: number;
-  takenOver: boolean;
-  offlineStreak: number;
-  activeToken: string | null;
-  mediaSessionId: string;
-  routeEpoch: number;
-  sessionToken: number;
-  originalUrl: string;
-  diagnostics: string;
-  sourceStale: boolean;
-  trackMeta: HostTrackMeta;
-  volumes: Map<string, number>;
+  readonly mode: RouteMode;
+  readonly browsing: boolean;
+  readonly link: 'up' | 'lost';
+  readonly targetId: string | null;
+  readonly targetName: string;
+  readonly playing: boolean;
+  readonly position: number;
+  readonly duration: number;
+  readonly trackSeq: number;
+  readonly playerTrackSeq: number;
+  readonly deviceVolume: number | null;
+  readonly savedLocalVolume: number | null;
+  readonly volumeGuardUntil: number;
+  readonly takenOver: boolean;
+  readonly offlineStreak: number;
+  readonly activeToken: string | null;
+  readonly mediaSessionId: string;
+  readonly routeEpoch: number;
+  readonly sessionToken: number;
+  readonly originalUrl: string;
+  readonly diagnostics: string;
+  readonly sourceStale: boolean;
+  readonly trackMeta: Readonly<HostTrackMeta>;
 
   schedule(fn: () => void, ms: number): CancelableTimer;
   runRoute<T>(task: () => Promise<T>): Promise<T>;
@@ -269,25 +319,33 @@ export interface SessionDriverContext {
   stopRemote(clearUrl: boolean): Promise<void>;
   canceledConnection(): { ok: false; error: string };
   loseLink(reason: string): Promise<void>;
-  loseAirplay(reason: string, token?: number): Promise<void>;
   pollOnce(): Promise<void>;
   statePayload(): DriverStatePayload;
   playerEventTrackSeq(fallback?: number): number;
   emitPlayer(event: string, ...args: unknown[]): void;
   emitOutput(event: { type: string; payload?: unknown }): void;
   publish(): void;
-  getDlnaTargetCount(): number;
-  getDlnaFailureDiagnostics(): string;
+
+  /** 跨协议空扫描诊断（由宿主聚合各驱动的 diagnosticsOnEmptyScan 钩子）。 */
+  emptyScanDiagnostics(requester: RouteMode): string;
+  setDiagnostics(message: string): void;
+  updateTrackMeta(patch: Partial<HostTrackMeta>): void;
+  rememberVolume(targetId: string, volume: number): void;
+  beginRouteSession(input: BeginRouteSessionInput): void;
+  rollbackRouteToLocal(input: { deviceVolume?: number | null; diagnostics: string }): void;
+  applyPlaybackState(patch: SessionPlaybackPatch): void;
+  notePollFailure(): number;
+  /** 将链路标记为断开（AirPlay 自管理 loseBody 时使用），返回前不触发事件广播。 */
+  setLinkLost(message: string): void;
 }
 
 /**
  * 远端媒体驱动（DLNA / 小米云端投放）的公共控制契约。
  * 宿主只通过该接口下发 load/play/seek 等命令并读取 seek 能力，不再判断 backend 具体类型。
  */
-export interface RemoteMediaDriver {
+export interface RemoteMediaDriver extends SessionProtocolDriver {
   readonly backend: RemoteBackend | null;
   readonly seekDisabled: boolean;
-  readonly seekCapability: OutputCapability['seek'];
   loadBody(
     url: string,
     generation: number,
@@ -302,6 +360,4 @@ export interface RemoteMediaDriver {
   seekBody(time: number, generation: number): Promise<void>;
   volumeBody(volume: number, generation: number): Promise<void>;
   pollOnce(): Promise<void>;
-  stopTimers(): void;
-  stopSession(): Promise<void>;
 }

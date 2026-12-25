@@ -363,6 +363,105 @@ test('output connect 预解析按封锁机型、音质偏好与单曲覆盖选�
   }
 });
 
+test('output connect 仅在交接成功后回写预解析音质，失败或异常时不污染音质角标', async () => {
+  const HASH = 'ABCDEF1234567890ABCDEF1234567890';
+  const makeFixture = ({
+    defaultAudioQuality = 'high',
+    connectResult = { ok: true },
+    connectError = null,
+  } = {}) => {
+    const calls = { mp3: [], connect: [] };
+    const settings = reactive({ networkPlaybackEnabled: true, defaultAudioQuality });
+    const playerStore = reactive({
+      currentTrackSnapshot: {
+        hash: HASH,
+        albumId: 'a1',
+        albumAudioId: '2002',
+        duration: 200,
+      },
+      currentAudioQualityOverride: null,
+      currentResolvedAudioQuality: null,
+    });
+    const api = {
+      connect: async (...args) => {
+        calls.connect.push(args);
+        if (connectError) throw connectError;
+        return connectResult;
+      },
+      getSession: async () => ({}),
+    };
+    const { useOutputStore } = compile(
+      '../src/renderer/stores/output.ts',
+      {
+        vue,
+        pinia: { defineStore: (_id, setup) => setup },
+        './setting': { useSettingStore: () => settings },
+        '../../shared/xiaomiCast': xiaomiShared,
+        './listenTogether': { useListenTogetherStore: () => ({ joined: false }) },
+        './player': { usePlayerStore: () => playerStore },
+        '@/api/music': {
+          getSongMp3Url: async (hash, quality, options) => {
+            calls.mp3.push({ hash, quality, options });
+            return {
+              status: 1,
+              url: [
+                quality === 'flac'
+                  ? `https://cdn.example/${hash}.flac`
+                  : `https://cdn.example/${hash}-${quality}.mp3`,
+              ],
+            };
+          },
+        },
+      },
+      { window: { electron: { output: api } } },
+    );
+    const scope = effectScope(true);
+    const store = scope.run(() => useOutputStore());
+    store.targets.value = [
+      { targetId: 'xiaomi:1', protocol: 'xiaomi', displayName: '卧室音箱', hardware: 'LX04' },
+    ];
+    return { store, calls, playerStore, cleanup: () => scope.stop() };
+  };
+
+  // 偏好高于 320（high）时同样先尝试 FLAC，成功后写入已解析音质。
+  const success = makeFixture();
+  try {
+    assert.deepEqual(await success.store.connect('xiaomi:1'), { ok: true });
+    assert.deepEqual(
+      success.calls.mp3.map((call) => call.quality),
+      ['flac'],
+    );
+    assert.equal(success.calls.connect[0][2].url, `https://cdn.example/${HASH}.flac`);
+    assert.equal(success.calls.connect[0][2].mime, 'audio/flac');
+    assert.equal(success.playerStore.currentResolvedAudioQuality, 'flac');
+  } finally {
+    success.cleanup();
+  }
+
+  // 交接返回 ok:false：预解析命中也不得提前写入音质角标。
+  const refused = makeFixture({ connectResult: { ok: false, error: 'pin-invalid' } });
+  try {
+    const result = await refused.store.connect('xiaomi:1');
+    assert.deepEqual(result, { ok: false, error: 'pin-invalid' });
+    assert.equal(refused.calls.mp3.length, 1);
+    assert.equal(refused.playerStore.currentResolvedAudioQuality, null);
+    assert.match(refused.store.error.value, /密码或验证码不正确/);
+  } finally {
+    refused.cleanup();
+  }
+
+  // 交接抛错：同样不写入音质角标，并保留错误文案。
+  const thrown = makeFixture({ connectError: new Error('socket closed') });
+  try {
+    const result = await thrown.store.connect('xiaomi:1');
+    assert.deepEqual(result, { ok: false, error: 'socket closed' });
+    assert.equal(thrown.playerStore.currentResolvedAudioQuality, null);
+    assert.equal(thrown.store.error.value, 'socket closed');
+  } finally {
+    thrown.cleanup();
+  }
+});
+
 test('audioManager 各音质设置入口在封顶期间阻止写入高于 320 的音质', async () => {
   const { createAudioManager } = compile('../src/renderer/stores/player/audio.ts', {
     './utils': {

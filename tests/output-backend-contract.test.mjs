@@ -36,11 +36,6 @@ const { DlnaBackend } = compile('../src/main/mediaTransport/dlnaAdapter.ts', {
   './didlLite': didl,
   './genaReceiver': gena,
 });
-const { OutputSessionManager } = compile('../src/main/outputs/sessionManager.ts', {
-  events: { EventEmitter },
-  '../../shared/playbackOutput': shared,
-  './sessionLogic': logic,
-});
 const event = (fields) =>
   `<Event><InstanceID val="0">${Object.entries(fields)
     .map(([key, value]) => `<${key} val="${value}"/>`)
@@ -180,45 +175,4 @@ test('failed SOAP commands reject without changing the session gate', async () =
   assert.equal(after.routeEpoch, before.routeEpoch);
   assert.equal(after.trackGeneration, before.trackGeneration);
   assert.equal(after.capabilities.seek, 'none');
-});
-
-const adapter = (disconnect = async () => {}) => ({
-  connect: async () => ({ ok: true }),
-  disconnect,
-  getCapabilities: () => ({ ...shared.DEFAULT_OUTPUT_CAPABILITIES }),
-  getTargets: () => [],
-  outputEvents: new EventEmitter(),
-});
-
-test('switching output awaits old adapter cleanup and contains rejected disconnects', async () => {
-  const manager = new OutputSessionManager({ bus: new EventEmitter() });
-  let rejectDisconnect;
-  const pending = new Promise((_, reject) => {
-    rejectDisconnect = reject;
-  });
-  await manager.connectAdapter(
-    adapter(() => pending),
-    { protocol: 'dlna' },
-  );
-  let finished = false;
-  const switching = manager.connectAdapter(adapter(), { protocol: 'dlna' }).then((result) => {
-    finished = true;
-    return result;
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(finished, false);
-  rejectDisconnect(new Error('Device offline'));
-  assert.deepEqual(await switching, { ok: true });
-  assert.equal(manager.buildSnapshot().state, 'unknown');
-});
-
-test('reconnecting the same adapter does not disconnect the new connection', async () => {
-  const manager = new OutputSessionManager({ bus: new EventEmitter() });
-  let disconnects = 0;
-  const current = adapter(async () => {
-    disconnects++;
-  });
-  await manager.connectAdapter(current, { protocol: 'dlna' });
-  await manager.connectAdapter(current, { protocol: 'dlna' });
-  assert.equal(disconnects, 0);
 });

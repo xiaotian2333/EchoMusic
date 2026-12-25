@@ -1218,6 +1218,8 @@ export const createPlaybackManager = (
       settingStore.compatibilityMode ? 'compat' : 'strict',
       // AB 循环期间暂停跨曲过渡；关闭后沿用用户的歌曲过渡设置。
       state.abLoop.enabled ? 'ab-loop' : '',
+      // 输出协议决定本机是否接管传输（投放态禁用本地预准备），切换后预准备与超时抑制键必须失效
+      getOutputProtocol?.() ?? 'local',
     ].join('|');
   };
 

@@ -1,7 +1,7 @@
 /**
  * dlnaAdapter.ts —— 宿主 DLNA 远程媒体后端（design §5"宿主统一输出会话 + 内部协议适配器"）。
  *
- * 契约（对齐 outputs/sessionManager 的 OutputBackendLike，测试注入 mock，不依赖 .node）：
+ * 契约（实现本文件导出的 OutputBackendLike 后端接口，测试注入 mock，不依赖 .node）：
  * - 把宿主输出命令翻译成 AVTransport / RenderingControl SOAP action（经 echo-upnp
  *   原生 loadDevice / action / clearDeviceCache）；
  * - 以 didlLite.buildDidlLite 生成 CurrentURIMetaData，复用输出会话门（sessionLogic 的
@@ -12,9 +12,10 @@
  * 本文件不触碰插件 API；renderer 的 player:* 契约不变。
  */
 import { EventEmitter } from 'events';
-import type { OutputBackendLike } from '../outputs/sessionManager';
 import {
+  type OutputBackendSemantics,
   type OutputCapability,
+  type OutputProtocol,
   type OutputSessionSnapshot,
   type OutputTrackMeta,
 } from '../../shared/playbackOutput';
@@ -106,6 +107,28 @@ function parseUpnpDuration(value: string | undefined): number | null {
   if (!match) return null;
   const [hours, minutes, seconds] = match.slice(1).map(Number);
   return minutes < 60 && seconds < 60 ? hours * 3600 + minutes * 60 + seconds : null;
+}
+
+/** 输出媒体后端的最小控制契约（原 sessionManager 中的类型，随未接线会话模型移除下沉到适配器）。 */
+export interface OutputBackendLike {
+  readonly protocol: OutputProtocol;
+  readonly semantics: OutputBackendSemantics;
+  beginSourceChange(): number;
+  load(url: string, requestId?: number): Promise<{ seq: number; duration: number } | null>;
+  loadMkv(
+    url: string,
+    trackId: number,
+    requestId?: number,
+  ): Promise<{ seq: number; duration: number } | null>;
+  switchSource(url: string, trackId?: number | null): Promise<[number, number, number] | null>;
+  play(requestId?: number): Promise<void>;
+  pause(): Promise<void>;
+  stop(): Promise<void>;
+  seek(time: number): Promise<void>;
+  setVolume(volume: number): Promise<void>;
+  getState(): unknown;
+  isBusy(): Promise<boolean>;
+  setTrackMeta?(meta: OutputTrackMeta): Promise<void>;
 }
 
 export class DlnaBackend implements OutputBackendLike {

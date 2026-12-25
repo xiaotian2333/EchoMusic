@@ -429,6 +429,28 @@ export class XiaomiRuntime implements XiaomiControlLike {
   private handleControlError(error: unknown): never {
     const message = error instanceof Error ? error.message : String(error);
     if (message.startsWith('AUTH_EXPIRED:')) {
+      // 换号窗口内旧账号的在途请求失败也会带 AUTH_EXPIRED 前缀：若原生当前会话已属于另一个账号，
+      // 绝不能清掉新账号凭据或把新账号登出。
+      let nativeCredentials: NativeCredentials | null = null;
+      try {
+        nativeCredentials = this.native?.getSessionCredentials?.() ?? null;
+      } catch {
+        nativeCredentials = null;
+      }
+      const accountSwitched =
+        message.includes('登录账号已切换') ||
+        (nativeCredentials?.userId != null &&
+          this.userId != null &&
+          nativeCredentials.userId !== this.userId);
+      if (accountSwitched) {
+        if (nativeCredentials) {
+          this.loggedIn = true;
+          this.userId = nativeCredentials.userId;
+          this.obtainedAt = nativeCredentials.obtainedAtMs;
+          if (this.native) this.lastCredVersion = this.native.credentialsVersion();
+        }
+        throw new Error('登录账号已切换，本次旧会话请求已取消');
+      }
       this.loggedIn = false;
       this.lastErrorRef.value = '小米登录态已失效，请重新扫码登录';
       // 同步清除已落盘的加密凭据，避免重启应用后又恢复过期 token；原生会话尽力异步清理。
@@ -481,7 +503,8 @@ export class XiaomiRuntime implements XiaomiControlLike {
         typeof result.error === 'string' &&
         result.error.startsWith('AUTH_EXPIRED:')
       ) {
-        return this.handleControlError(new Error(result.error));
+        // 直接抛出原始 AUTH_EXPIRED 错误，由 withControlCall 外层统一进入一次 handleControlError。
+        throw new Error(result.error);
       }
       return result;
     });

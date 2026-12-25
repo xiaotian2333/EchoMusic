@@ -881,6 +881,72 @@ test('passToken 解析拒绝携带换行或控制字符的输入', () => {
   assert.match(crlf.error, /控制字符/);
   const nul = shared.parsePassTokenInput({ userId: '12345', passToken: 'token\u0000abc' });
   assert.equal(nul.ok, false);
+  // 分号可拼接 Cookie 属性（如 "; userId=999"），独立 passToken 分支必须拒绝；
+  // 整串 Cookie 粘贴分支则提取其中的 passToken 值，值本身不含分号仍可正常登录。
+  const semicolon = shared.parsePassTokenInput({
+    userId: '12345',
+    passToken: 'token-abc; userId=999',
+  });
+  assert.equal(semicolon.ok, false);
+  const semicolonTail = shared.parsePassTokenInput({
+    userId: '12345',
+    passToken: 'token-abc;',
+  });
+  assert.equal(semicolonTail.ok, false);
+});
+
+test('XiaomiRuntime 换号后旧请求的 AUTH_EXPIRED（账号已切换）不误登出新账号', async () => {
+  const { store } = makeMemoryStore(true);
+  const accountB = {
+    userId: '22222',
+    serviceToken: 'svc-b',
+    ssecurity: 'sec-b',
+    passToken: 'ptk-b',
+    cUserId: '',
+    deviceId: 'D-B',
+    obtainedAtMs: 2000,
+  };
+  assert.equal(store.saveCredentials(accountB), true);
+
+  let currentCreds = { ...accountB };
+  let clearCount = 0;
+  let authChanges = 0;
+  const native = {
+    setSessionCredentials(creds) {
+      currentCreds = { ...creds };
+    },
+    getSessionCredentials() {
+      return currentCreds;
+    },
+    credentialsVersion() {
+      return 2;
+    },
+    async clearSession() {
+      clearCount += 1;
+    },
+    async playUrl() {
+      return { ok: false, method: 'url', error: 'AUTH_EXPIRED: 登录账号已切换，请重新操作' };
+    },
+  };
+  const runtime = new XiaomiRuntime({
+    native,
+    store,
+    onAuthChanged: () => {
+      authChanges += 1;
+    },
+  });
+  assert.equal(runtime.authStatus().loggedIn, true);
+  assert.equal(runtime.authStatus().userId, '22222');
+
+  await assert.rejects(
+    () => runtime.playUrl('dev-1', 'https://cdn.example.com/a.mp3'),
+    /登录账号已切换/,
+  );
+  assert.equal(runtime.authStatus().loggedIn, true, '旧账号请求换号失败不得把新账号标记为未登录');
+  assert.equal(runtime.authStatus().userId, '22222');
+  assert.deepEqual(store.loadCredentials(), accountB, '新账号已落盘凭据不得被旧请求清除');
+  assert.equal(clearCount, 0, '不得清空新账号的原生会话');
+  assert.equal(authChanges, 0, '非真实登录失效不触发退出广播');
 });
 
 test('XiaomiRuntime 各控制接口在原生自动续期后均回写新凭据，hasPassToken 反映真实 passToken', async () => {

@@ -19,16 +19,21 @@ import { CommandGate } from './commandGate';
 import { DlnaSessionDriver } from './drivers/dlnaSessionDriver';
 import { AirplaySessionDriver } from './drivers/airplaySessionDriver';
 import { XiaomiSessionDriver } from './drivers/xiaomiSessionDriver';
-import { defaultSchedule } from './drivers/driverUtils';
+import { VOLUME_GUARD_MS, defaultSchedule } from './drivers/driverUtils';
+import { RemoteMediaDriverBase } from './drivers/remoteMediaDriverBase';
 import type {
   AirplayScanStats,
   AirplayTarget,
+  BeginRouteSessionInput,
   DlnaTarget,
   DriverStatePayload,
   HostTrackMeta,
   OutputHostDeps,
+  RemoteMediaDriver,
   RouteMode,
   SessionDriverContext,
+  SessionPlaybackPatch,
+  SessionProtocolDriver,
   XiaomiTarget,
 } from './drivers/types';
 import type { DlnaDeviceEntry } from './drivers/types';
@@ -61,6 +66,7 @@ export class OutputHost implements SessionDriverContext {
   private readonly dlnaDriver: DlnaSessionDriver;
   private readonly airplayDriver: AirplaySessionDriver;
   private readonly xiaomiDriver: XiaomiSessionDriver;
+  private readonly sessionDrivers: SessionProtocolDriver[];
 
   private localDevices: OutputTargetEntry[] = [];
   mode: RouteMode = 'local';
@@ -95,13 +101,17 @@ export class OutputHost implements SessionDriverContext {
     this.dlnaDriver = new DlnaSessionDriver(this);
     this.airplayDriver = new AirplaySessionDriver(this);
     this.xiaomiDriver = new XiaomiSessionDriver(this);
+    this.sessionDrivers = [this.dlnaDriver, this.airplayDriver, this.xiaomiDriver];
+  }
+
+  private driverForMode(mode: RouteMode): SessionProtocolDriver | undefined {
+    return this.sessionDrivers.find((driver) => driver.protocol === mode);
   }
 
   /** 当前远端原曲驱动（仅 dlna / xiaomi 时非空），宿主公共控制只面向统一契约。 */
-  private get activeRemote() {
-    if (this.mode === 'dlna') return this.dlnaDriver;
-    if (this.mode === 'xiaomi') return this.xiaomiDriver;
-    return null;
+  private get activeRemote(): RemoteMediaDriver | null {
+    const driver = this.driverForMode(this.mode);
+    return driver instanceof RemoteMediaDriverBase ? driver : null;
   }
 
   /** 当前活动后端兼容访问（供 setTrackMeta 与既有运行时/测试读取），由各驱动自持。 */
@@ -153,12 +163,7 @@ export class OutputHost implements SessionDriverContext {
 
   /** 是否真的在扫描：由各协议扫描生命周期标志聚合，不依赖 diagnostics 文案猜测。 */
   get searching(): boolean {
-    return (
-      this.wantsScan &&
-      (this.airplayDriver.scanFlightActive ||
-        this.dlnaDriver.scanning ||
-        this.xiaomiDriver.refreshing)
-    );
+    return this.wantsScan && this.sessionDrivers.some((driver) => driver.scanningActive);
   }
 
   get diagnosticMessage(): string {
@@ -290,6 +295,7 @@ export class OutputHost implements SessionDriverContext {
 
   snapshot(): OutputSessionSnapshot {
     const protocol = this.mode;
+    const driver = this.driverForMode(protocol);
     return {
       sessionId: protocol === 'local' ? 'local' : `${protocol}:${this.routeEpoch}`,
       routeEpoch: this.routeEpoch,
@@ -309,16 +315,11 @@ export class OutputHost implements SessionDriverContext {
       observedAt: this.now(),
       clockAccuracy: protocol === 'local' ? 'accurate' : 'approximate',
       durationSec: this.duration || null,
-      actualFormat: protocol === 'airplay' ? this.airplayDriver.format || null : null,
+      actualFormat: driver?.actualFormat ?? null,
       volume: this.deviceVolume,
       capabilities: {
         pause: protocol !== 'local',
-        seek:
-          protocol === 'xiaomi'
-            ? this.xiaomiDriver.seekCapability
-            : protocol === 'dlna' || protocol === 'airplay'
-              ? 'by-time'
-              : 'none',
+        seek: driver ? driver.seekCapability : 'none',
         volume: protocol !== 'local',
         mute: false,
         rate: false,
@@ -327,8 +328,7 @@ export class OutputHost implements SessionDriverContext {
         gapless: false,
         dsp: protocol === 'airplay',
         spectrum: protocol === 'local' || protocol === 'airplay',
-        relayed:
-          protocol === 'dlna' || protocol === 'xiaomi' ? Boolean(this.activeToken) : undefined,
+        relayed: driver?.relayedSupported ? Boolean(this.activeToken) : undefined,
       },
     };
   }
@@ -451,9 +451,28 @@ export class OutputHost implements SessionDriverContext {
       if (!driver) return null;
       const position = this.position;
       const wasPlaying = this.playing;
-      const loaded = await driver.loadBody(url, generation, generation, trackId);
+      // 把当前位置作为单次偏移起点传给驱动：小米中转直接下发字节偏移流（只推一次流），
+      // 直链在 loadAt 入口消费后不残留；DLNA 不支持偏移 load 时回到 0 由下方 seek 补齐。
+      const loaded = await driver.loadBody(
+        url,
+        generation,
+        generation,
+        trackId,
+        undefined,
+        position > 0.5 ? position : undefined,
+      );
       if (!loaded || generation !== this.commands.current) return null;
-      if (position > 0) await driver.seekBody(position, generation);
+      // 公网直链等禁用 seek 的输出绝不二次 seek（否则 XiaomiBackend.seek 直接抛错撕裂状态）；
+      // 已按偏移起播且实际落点与目标差值 <=1s 时也无需二次 seek 重推。
+      if (
+        position > 0 &&
+        !driver.seekDisabled &&
+        Math.abs(this.position - position) > 1 &&
+        generation === this.commands.current
+      ) {
+        await driver.seekBody(position, generation);
+      }
+      if (generation !== this.commands.current) return null;
       if (wasPlaying && !this.takenOver) await driver.playBody(generation);
       return [position, loaded.duration, loaded.seq];
     });
@@ -559,11 +578,10 @@ export class OutputHost implements SessionDriverContext {
   shutdown(): Promise<void> {
     if (this.shutdownFlight) return this.shutdownFlight;
     this.shuttingDown = true;
-    this.airplayDriver.invalidateScan();
+    for (const driver of this.sessionDrivers) driver.onShutdown();
     this.sessionToken += 1;
     this.commands.bump();
     this.stopTimers();
-    this.dlnaDriver.disarmPendingCallback();
     this.shutdownFlight = this.runRoute(async () => {
       await this.stopRemote(true);
       this.mode = 'local';
@@ -602,19 +620,20 @@ export class OutputHost implements SessionDriverContext {
 
   private async loseLinkBody(reason: string): Promise<void> {
     if (!this.ownsTransport || this.link === 'lost') return;
-    this.link = 'lost';
-    this.playing = false;
-    this.sessionToken += 1;
+    const authExpired = reason === 'auth-expired';
+    const message = authExpired
+      ? this.deps.xiaomiAuthStatus?.()?.lastError?.trim() || '小米登录已失效，请重新登录'
+      : '设备已断开，已暂停并保留队列。不会自动改回本机播放';
+    this.setLinkLost(message);
     this.commands.bump();
     this.stopTimers();
-    await this.dlnaDriver.dropSubscription();
+    for (const driver of this.sessionDrivers) await driver.onLoseLink();
     this.deps.media?.revokeSession(this.mediaSessionId);
     this.activeToken = null;
-    this.diagnostics = '设备已断开，已暂停并保留队列。不会自动改回本机播放';
     this.emitPlayer('state-change', this.statePayload());
     this.emitOutput({
       type: 'session-ended',
-      payload: { reason, lastKnownPositionSec: this.position },
+      payload: { reason, lastKnownPositionSec: this.position, message },
     });
     this.publish();
   }
@@ -644,21 +663,87 @@ export class OutputHost implements SessionDriverContext {
   }
 
   stopTimers(): void {
-    this.dlnaDriver.stopTimers();
-    this.airplayDriver.stopTimers();
-    this.xiaomiDriver.stopTimers();
+    for (const driver of this.sessionDrivers) driver.stopTimers();
   }
 
   schedule(fn: () => void, ms: number): { cancel(): void } {
     return (this.deps.schedule ?? defaultSchedule)(fn, ms);
   }
 
-  getDlnaTargetCount(): number {
-    return this.dlnaDriver.targetCount;
+  emptyScanDiagnostics(requester: RouteMode): string {
+    for (const driver of this.sessionDrivers) {
+      const text = driver.diagnosticsOnEmptyScan(requester);
+      if (text) return text;
+    }
+    return '未发现 AirPlay / DLNA 设备，请确认设备在同一局域网且 AirPlay 接收器已允许当前网络访问';
   }
 
-  getDlnaFailureDiagnostics(): string {
-    return this.dlnaDriver.failureDiagnosticsText();
+  setDiagnostics(message: string): void {
+    this.diagnostics = message;
+  }
+
+  updateTrackMeta(patch: Partial<HostTrackMeta>): void {
+    this.trackMeta = { ...this.trackMeta, ...patch };
+  }
+
+  rememberVolume(targetId: string, volume: number): void {
+    if (targetId) this.volumes.set(targetId, volume);
+  }
+
+  beginRouteSession(input: BeginRouteSessionInput): void {
+    this.routeEpoch += 1;
+    this.sessionToken += 1;
+    this.mode = input.mode;
+    this.link = 'up';
+    this.targetId = input.targetId;
+    this.targetName = input.targetName;
+    this.deviceVolume = input.volume;
+    if (input.savedLocalVolume != null) this.savedLocalVolume = input.savedLocalVolume;
+    if (input.volumeGuard) this.volumeGuardUntil = this.now() + VOLUME_GUARD_MS;
+    this.playing = false;
+    this.takenOver = false;
+    this.offlineStreak = 0;
+    if (input.withMediaSession) {
+      this.activeToken = null;
+      this.mediaSessionId = `${input.mode}:${this.routeEpoch}`;
+    }
+  }
+
+  rollbackRouteToLocal(input: { deviceVolume?: number | null; diagnostics: string }): void {
+    this.mode = 'local';
+    this.link = 'up';
+    this.targetId = null;
+    this.targetName = '';
+    this.deviceVolume = input.deviceVolume ?? this.deviceVolume;
+    this.diagnostics = input.diagnostics;
+  }
+
+  applyPlaybackState(patch: SessionPlaybackPatch): void {
+    if (patch.playing !== undefined) this.playing = patch.playing;
+    if (patch.position !== undefined) this.position = patch.position;
+    if (patch.duration !== undefined) this.duration = patch.duration;
+    if (patch.trackSeq !== undefined) this.trackSeq = patch.trackSeq;
+    if (patch.playerTrackSeq !== undefined) this.playerTrackSeq = patch.playerTrackSeq;
+    if (patch.originalUrl !== undefined) this.originalUrl = patch.originalUrl;
+    if (patch.activeToken !== undefined) this.activeToken = patch.activeToken;
+    if (patch.takenOver !== undefined) this.takenOver = patch.takenOver;
+    if (patch.sourceStale !== undefined) this.sourceStale = patch.sourceStale;
+    if (patch.deviceVolume !== undefined) this.deviceVolume = patch.deviceVolume;
+    if (patch.savedLocalVolume !== undefined) this.savedLocalVolume = patch.savedLocalVolume;
+    if (patch.volumeGuardUntil !== undefined) this.volumeGuardUntil = patch.volumeGuardUntil;
+    if (patch.offlineStreak !== undefined) this.offlineStreak = patch.offlineStreak;
+  }
+
+  notePollFailure(): number {
+    this.offlineStreak += 1;
+    return this.offlineStreak;
+  }
+
+  setLinkLost(message: string): void {
+    this.link = 'lost';
+    this.playing = false;
+    this.sessionToken += 1;
+    this.diagnostics = message;
   }
 
   statePayload(): DriverStatePayload {
@@ -693,7 +778,7 @@ export class OutputHost implements SessionDriverContext {
 
   publish(): void {
     if (this.shuttingDown) return;
-    this.xiaomiDriver.notePublished();
+    for (const driver of this.sessionDrivers) driver.onPublished();
     this.emitOutput({
       type: 'session-changed',
       payload: {

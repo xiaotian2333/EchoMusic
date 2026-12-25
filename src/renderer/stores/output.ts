@@ -6,10 +6,11 @@ import {
   isMp3AudioUrl,
   isXiaomiCompatibleAudioUrl,
   isXiaomiNoFlacHardware,
-  xiaomiMp3QualityCandidates,
+  xiaomiQualityCandidates,
   type XiaomiAuthStatus,
 } from '../../shared/xiaomiCast';
 import type { AudioQualityValue } from '../types';
+import type { usePlayerStore } from './player';
 
 export interface OutputTargetView {
   targetId: string;
@@ -126,7 +127,16 @@ export const useOutputStore = defineStore('output', () => {
     effects.run(() => {
       api.onEvent((event) => {
         if (event?.type === 'session-ended') {
-          error.value = '设备已断开，已暂停并保留队列。不会自动改回本机播放';
+          const payload =
+            event.payload && typeof event.payload === 'object'
+              ? (event.payload as { reason?: unknown; message?: unknown })
+              : null;
+          const message = typeof payload?.message === 'string' ? payload.message.trim() : '';
+          error.value =
+            message ||
+            (payload?.reason === 'auth-expired'
+              ? '小米登录已失效，请重新登录'
+              : '设备已断开，已暂停并保留队列。不会自动改回本机播放');
         }
         if (event?.payload && typeof event.payload === 'object') apply(event.payload as OutputView);
       });
@@ -218,15 +228,17 @@ export const useOutputStore = defineStore('output', () => {
     try {
       let initialMedia: { url: string; mime?: string; durationMs?: number } | undefined;
       let initialResolvedQuality: AudioQualityValue | undefined;
+      let playerStore: ReturnType<typeof usePlayerStore> | null = null;
       const targetItem = targets.value.find((item) => item.targetId === targetId);
       const targetProtocol = targetItem?.protocol;
       if (targetProtocol === 'xiaomi') {
         // 小米封锁机型（L05B/L05C 等）仅支持 MP3；非封锁机型按偏好优先 FLAC，失败回退 MP3。
         // 交接前先用 /song/url 预解析，避免把本机 OGG/MKV 推给音箱。
+        // 候选序列与切歌解析（resolver.ts）统一由 xiaomiQualityCandidates 生成。
         try {
-          const { usePlayerStore } = await import('./player');
+          const { usePlayerStore: resolvePlayerStore } = await import('./player');
           const { getSongMp3Url } = await import('@/api/music');
-          const playerStore = usePlayerStore();
+          playerStore = resolvePlayerStore();
           const track = playerStore.currentTrackSnapshot;
           if (track?.hash && track.source !== 'cloud') {
             const preferredQuality =
@@ -243,42 +255,29 @@ export const useOutputStore = defineStore('output', () => {
             };
             const durationMs =
               Number(track.duration) > 0 ? Number(track.duration) * 1000 : undefined;
-            if (!lockedMp3 && preferredQuality === 'flac') {
+            for (const candidate of xiaomiQualityCandidates(preferredQuality, lockedMp3)) {
               try {
-                const res = await getSongMp3Url(track.hash, 'flac', urlOptions);
-                const urls = extractMp3UrlsFromResponse(res, isXiaomiCompatibleAudioUrl);
-                if (urls.length) {
-                  initialMedia = {
-                    url: urls[0],
-                    mime: isFlacAudioUrl(urls[0]) ? 'audio/flac' : 'audio/mpeg',
-                    durationMs,
-                  };
-                  initialResolvedQuality = isFlacAudioUrl(urls[0]) ? 'flac' : '320';
-                }
+                const res = await getSongMp3Url(track.hash, candidate.quality, urlOptions);
+                const urls = extractMp3UrlsFromResponse(
+                  res,
+                  candidate.format === 'flac' ? isXiaomiCompatibleAudioUrl : isMp3AudioUrl,
+                );
+                if (!urls.length) continue;
+                initialMedia = {
+                  url: urls[0],
+                  mime: isFlacAudioUrl(urls[0]) ? 'audio/flac' : 'audio/mpeg',
+                  durationMs,
+                };
+                initialResolvedQuality =
+                  candidate.format === 'flac'
+                    ? isFlacAudioUrl(urls[0])
+                      ? 'flac'
+                      : '320'
+                    : candidate.quality;
+                break;
               } catch {
-                // FLAC 直链解析失败时回退 MP3 候选。
+                // 尝试下一档音质候选。
               }
-            }
-            if (!initialMedia) {
-              for (const q of xiaomiMp3QualityCandidates(preferredQuality)) {
-                try {
-                  const res = await getSongMp3Url(track.hash, q, urlOptions);
-                  const urls = extractMp3UrlsFromResponse(res, isMp3AudioUrl);
-                  if (!urls.length) continue;
-                  initialMedia = {
-                    url: urls[0],
-                    mime: 'audio/mpeg',
-                    durationMs,
-                  };
-                  initialResolvedQuality = q;
-                  break;
-                } catch {
-                  // 尝试下一档 MP3 音质。
-                }
-              }
-            }
-            if (initialResolvedQuality) {
-              playerStore.currentResolvedAudioQuality = initialResolvedQuality;
             }
           }
         } catch {
@@ -286,6 +285,10 @@ export const useOutputStore = defineStore('output', () => {
         }
       }
       const result = await api.connect(targetId, pin, initialMedia);
+      // 仅在交接成功后写入已解析音质，避免交接失败回滚本机播放时污染音质角标。
+      if (result.ok && initialResolvedQuality && playerStore) {
+        playerStore.currentResolvedAudioQuality = initialResolvedQuality;
+      }
       if (!result.ok) error.value = outputErrorMessage(result.error);
       apply(await api.getSession());
       return result;

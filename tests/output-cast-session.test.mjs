@@ -146,6 +146,10 @@ function harness(options = {}) {
     emitOutput: (event) => output.push(event),
     log: (level, message) => logs.push([level, message]),
     runAirplayDiagnostics: options.runAirplayDiagnostics,
+    gena: options.gena,
+    subscribe: options.subscribe,
+    unsubscribe: options.unsubscribe,
+    renew: options.renew,
   });
   host.noteDlnaDevices([{ usn: 'uuid:renderer-1', location: LOCATION, server: 'Speaker' }]);
   return {
@@ -1244,5 +1248,105 @@ test('a device note never repeats the same value twice', () => {
     assert.doesNotMatch(note, /S12 · S12/);
   } finally {
     void media;
+  }
+});
+
+test('DLNA switchSource 先装载再补一次原位 seek（保持非偏移设备换源进度）', async () => {
+  const { host, calls, transport, media } = harness({
+    localPath: 'https://cdn.example/first.mp3',
+    localPlaying: true,
+    localTimePos: 45,
+    localDuration: 120,
+  });
+  try {
+    assert.deepEqual(await host.connect('uuid:renderer-1'), { ok: true });
+    transport.rel = '00:00:45';
+    await host.pollOnce();
+    assert.equal(host.position, 45);
+
+    calls.length = 0;
+    const result = await host.switchSource('https://cdn.example/second.mp3');
+    assert.ok(Array.isArray(result));
+    const names = calls.map((call) => call.name);
+    const uriIdx = names.indexOf('SetAVTransportURI');
+    const seekIdx = names.lastIndexOf('Seek');
+    assert.ok(uriIdx >= 0, '换源应下发新的 SetAVTransportURI');
+    assert.equal(calls[uriIdx].args.CurrentURI, 'https://cdn.example/second.mp3');
+    assert.ok(seekIdx > uriIdx, '换源后应在 SetAVTransportURI 之后执行 Seek 恢复位置');
+    assert.equal(calls[seekIdx].args.Target, '00:00:45');
+    assert.equal(host.position, 45);
+  } finally {
+    await media.stop();
+  }
+});
+
+test('OutputHost 切换投放目标等待旧会话清理并容忍旧清理异常', async () => {
+  let releaseOldStop;
+  const oldStopGate = new Promise((resolve) => {
+    releaseOldStop = resolve;
+  });
+  let rejectStop = false;
+  let oldStopCalls = 0;
+  const box = harness({
+    native: {
+      async loadDevice(url) {
+        return {
+          descriptionUrl: url,
+          deviceType: 'urn:schemas-upnp-org:device:MediaRenderer:1',
+          friendlyName: url.includes('two') ? 'Speaker Two' : 'Speaker One',
+          services: SERVICES,
+        };
+      },
+      async action(url, _serviceId, name) {
+        if (name === 'GetProtocolInfo') return { Sink: 'http-get:*:audio/mpeg:*' };
+        if (name === 'GetVolume') return { CurrentVolume: '20' };
+        if (name === 'GetTransportInfo') return { CurrentTransportState: 'STOPPED' };
+        if (name === 'GetPositionInfo') {
+          return { RelTime: '00:00:00', TrackDuration: '00:02:00', TrackURI: '' };
+        }
+        if (name === 'Stop' && url.includes('one')) {
+          oldStopCalls += 1;
+          if (rejectStop) throw new Error('旧音箱离线拒绝 Stop');
+          return oldStopGate;
+        }
+        return {};
+      },
+      async clearDeviceCache() {},
+    },
+  });
+  try {
+    box.host.noteDlnaDevices([
+      { usn: 'uuid:one', location: 'http://192.0.2.10/one.xml', server: 'One' },
+      { usn: 'uuid:two', location: 'http://192.0.2.11/two.xml', server: 'Two' },
+    ]);
+    assert.deepEqual(await box.host.connect('uuid:one'), { ok: true });
+
+    // 1) 旧设备 Stop 挂起时切换任务串行等待旧清理完成。
+    let switched = false;
+    const switching = box.host.connect('uuid:two').then((result) => {
+      switched = true;
+      return result;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(oldStopCalls, 1, '切换前已开始清理旧设备会话');
+    assert.equal(switched, false, '旧会话清理未完成前不得提前完成切换');
+    releaseOldStop({});
+    assert.deepEqual(await switching, { ok: true });
+    assert.equal(switched, true);
+    assert.equal(box.host.targetId, 'uuid:two');
+    assert.equal(box.host.link, 'up');
+
+    // 2) 旧会话清理抛异常（Stop 被拒）被收敛，不会阻断切回旧设备的新连接。
+    rejectStop = true;
+    assert.deepEqual(await box.host.connect('uuid:one'), { ok: true });
+    assert.equal(box.host.targetId, 'uuid:one');
+    assert.equal(box.host.link, 'up');
+    assert.deepEqual(await box.host.connect('uuid:two'), { ok: true });
+    assert.equal(box.host.targetId, 'uuid:two');
+    assert.equal(box.host.link, 'up');
+  } finally {
+    releaseOldStop({});
+    await box.media.stop();
   }
 });

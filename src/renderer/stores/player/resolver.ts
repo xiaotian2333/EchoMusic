@@ -32,7 +32,7 @@ import {
   isMp3AudioUrl,
   isXiaomiCompatibleAudioUrl,
   isXiaomiQualityAboveHigh,
-  xiaomiMp3QualityCandidates,
+  xiaomiQualityCandidates,
 } from '../../../shared/xiaomiCast';
 import type { PlayerState } from './state';
 import {
@@ -438,11 +438,14 @@ export const createResolver = (
   ): Promise<ResolvedAudioSource> => {
     const effectOverride = options?.effect !== undefined ? normalizeEffect(options.effect) : null;
     const isXiaomiTarget = (getOutputProtocol?.() ?? 'local') === 'xiaomi';
+    // 封锁机型（输出上限 320）只允许复用 MP3，避免把本机缓存的 FLAC 交给不支持 FLAC 的音箱。
+    const canReuseXiaomiAudio = (url: string) =>
+      getOutputQualityCeiling?.() === '320' ? isMp3AudioUrl(url) : isXiaomiCompatibleAudioUrl(url);
     const canReuseCurrentSource =
       !effectOverride &&
       state.currentResolvedSourceKind !== 'mv' &&
       !!track.audioUrl &&
-      !(isXiaomiTarget && !isXiaomiCompatibleAudioUrl(track.audioUrl)) &&
+      !(isXiaomiTarget && !canReuseXiaomiAudio(track.audioUrl)) &&
       !options?.forceReload &&
       !!state.currentTrackId &&
       String(track.id) === String(state.currentTrackId) &&
@@ -804,52 +807,32 @@ export const createResolver = (
       settingStore.viperQualityEnabled === false && isViperAudioQuality(quality)
         ? '蝰蛇音质未开启'
         : getPlaybackQualityAccessReason(quality, qualityAccess, qualityAccessStore.membership);
-    // 小米音箱：封锁机型仅支持 MP3；非封锁机型允许先按偏好尝试 FLAC 直链，失败回退 MP3。
+    // 小米音箱：封锁机型仅支持 MP3；非封锁机型按偏好优先尝试 FLAC 直链，未命中回退 MP3。
+    // 候选序列与交接预解析（output.ts）统一由 xiaomiQualityCandidates 生成，口径一致。
     // 本机音效与分轨只作用于本机 PCM，不应用到小米云端投放流。
     if (isXiaomiTarget && catalogHash) {
-      if (audioQuality === 'flac' && getOutputQualityCeiling?.() !== '320') {
+      const lockedMp3 = getOutputQualityCeiling?.() === '320';
+      for (const candidate of xiaomiQualityCandidates(audioQuality, lockedMp3)) {
         if (!isCurrentQualityAccess()) {
           return { url: '', quality: null, effect: 'none', loudness: null };
         }
         try {
-          const res = await getSongMp3Url(catalogHash, 'flac', getCatalogUrlOptions());
-          const urls = resolveUrlsFromResponse(res).filter(isXiaomiCompatibleAudioUrl);
-          if (urls.length) {
-            rememberCatalogTrackLoudness(res);
-            const transformed = await finalizeResolvedSource(
-              {
-                url: urls[0],
-                urls,
-                quality: isFlacAudioUrl(urls[0]) ? 'flac' : '320',
-                effect: 'none',
-                loudness: catalogLoudness,
-                sourceKind: 'catalog',
-              },
-              'catalog',
-              catalogNetworkKeyPromise,
-            );
-            if (transformed) return transformed;
-          }
-        } catch (error) {
-          logger.warn('PlayerResolver', 'Fetch Xiaomi FLAC url failed:', {
-            error: String(error),
-          });
-        }
-      }
-      for (const mp3Quality of xiaomiMp3QualityCandidates(audioQuality)) {
-        if (!isCurrentQualityAccess()) {
-          return { url: '', quality: null, effect: 'none', loudness: null };
-        }
-        try {
-          const res = await getSongMp3Url(catalogHash, mp3Quality, getCatalogUrlOptions());
+          const res = await getSongMp3Url(catalogHash, candidate.quality, getCatalogUrlOptions());
           rememberCatalogTrackLoudness(res);
-          const urls = resolveUrlsFromResponse(res).filter(isMp3AudioUrl);
+          const urls = resolveUrlsFromResponse(res).filter(
+            candidate.format === 'flac' ? isXiaomiCompatibleAudioUrl : isMp3AudioUrl,
+          );
           if (!urls.length) continue;
           const transformed = await finalizeResolvedSource(
             {
               url: urls[0],
               urls,
-              quality: mp3Quality,
+              quality:
+                candidate.format === 'flac'
+                  ? isFlacAudioUrl(urls[0])
+                    ? 'flac'
+                    : '320'
+                  : candidate.quality,
               effect: 'none',
               loudness: catalogLoudness,
               sourceKind: 'catalog',
@@ -859,13 +842,14 @@ export const createResolver = (
           );
           if (transformed) return transformed;
         } catch (error) {
-          logger.warn('PlayerResolver', 'Fetch Xiaomi MP3 url failed:', {
-            quality: mp3Quality,
+          logger.warn('PlayerResolver', 'Fetch Xiaomi direct url failed:', {
+            quality: candidate.quality,
+            format: candidate.format,
             error: String(error),
           });
         }
       }
-      logger.warn('PlayerResolver', '小米音箱 MP3 直链解析未命中，回退通用音质解析');
+      logger.warn('PlayerResolver', '小米音箱直链解析未命中，回退通用音质解析');
     }
 
     if (

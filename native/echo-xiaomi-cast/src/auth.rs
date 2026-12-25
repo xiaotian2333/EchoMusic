@@ -460,6 +460,15 @@ fn describe_login_error(json: &Value, fallback: &str) -> String {
     }
 }
 
+/// 校验会写入 Cookie / 请求头的账号字段：拒绝 ASCII 控制字符（如 `\r\n`）与分号 `;`，
+/// 防止借助 `; userId=999` 或换行注入额外 Cookie / 请求头字段。
+fn validate_cookie_field(name: &str, raw: &str) -> Result<(), String> {
+    if raw.chars().any(|c| c.is_ascii_control() || c == ';') {
+        return Err(format!("{name} 包含非法控制字符或分号"));
+    }
+    Ok(())
+}
+
 /// 用 userId + passToken 换取 `micoapi` 的 serviceToken。
 pub async fn exchange_pass_token(
     client: &Client,
@@ -469,10 +478,12 @@ pub async fn exchange_pass_token(
     c_user_id: &str,
     mut jar: CookieJar,
 ) -> Result<(XiaomiCredentials, CookieJar), String> {
-    // 入口处统一校验 passToken 原始输入，避免换行等控制字符注入 Cookie 头（覆盖循环内每一跳）。
-    if pass_token.chars().any(|c| c.is_ascii_control()) {
-        return Err("passToken 包含非法控制字符".to_string());
-    }
+    // 入口处先对 trim 之前的原始输入统一校验四个会进入 Cookie 头的参数：
+    // 只要包含 ASCII 控制字符或分号 `;` 即直接拒绝，绝不发出网络请求（覆盖循环内每一跳）。
+    validate_cookie_field("passToken", pass_token)?;
+    validate_cookie_field("userId", user_id)?;
+    validate_cookie_field("deviceId", device_id)?;
+    validate_cookie_field("cUserId", c_user_id)?;
     let uid = user_id.trim();
     let ptk = pass_token.trim();
     if uid.is_empty() || ptk.is_empty() {
@@ -752,7 +763,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err, "passToken 包含非法控制字符");
+        assert_eq!(err, "passToken 包含非法控制字符或分号");
 
         // 仅含空白仍按原有空值提示拒绝。
         let err_empty = exchange_pass_token(
@@ -766,5 +777,64 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err_empty.contains("请填写小米 userId 和 passToken"));
+    }
+
+    #[tokio::test]
+    async fn exchange_pass_token_rejects_cookie_injection_in_all_fields() {
+        // 1ms 超时只是兜底：合法校验必须在发起任何网络请求前同步返回 Err。
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1))
+            .build()
+            .unwrap();
+
+        // passToken：分号注入、分号结尾、换行注入（含首尾换行，必须在 trim 之前拦下）。
+        for bad in [
+            "TOKEN; userId=999",
+            "TOKEN;",
+            "TOKEN\r\nX-Injected: 1",
+            "\r\nTOKEN",
+            "TOKEN\n",
+        ] {
+            let err = exchange_pass_token(&client, "12345", bad, "device", "", Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err, "passToken 包含非法控制字符或分号",
+                "passToken 非法输入: {bad:?}"
+            );
+        }
+
+        // userId：分号注入与控制字符。
+        for bad in ["12345; userId=999", "12345;", "12345\r\nX: 1", "12345\n"] {
+            let err = exchange_pass_token(&client, bad, "TOKEN", "device", "", Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err, "userId 包含非法控制字符或分号",
+                "userId 非法输入: {bad:?}"
+            );
+        }
+
+        // deviceId：换行注入与分号注入。
+        for bad in ["dev\r\nX-Injected: 1", "dev; userId=999", "dev;"] {
+            let err = exchange_pass_token(&client, "12345", "TOKEN", bad, "", Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err, "deviceId 包含非法控制字符或分号",
+                "deviceId 非法输入: {bad:?}"
+            );
+        }
+
+        // cUserId：分号注入与控制字符。
+        for bad in ["cuser; userId=999", "cuser;", "cuser\r\nX: 1", "cuser\n"] {
+            let err = exchange_pass_token(&client, "12345", "TOKEN", "device", bad, Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err, "cUserId 包含非法控制字符或分号",
+                "cUserId 非法输入: {bad:?}"
+            );
+        }
     }
 }

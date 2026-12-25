@@ -86,7 +86,7 @@ function makeResolverFixture(outputProtocol, defaultQuality = 'flac', options = 
     currentAudioCandidateUrls: [],
     currentAudioCandidateSources: [],
     currentResolvedSourceKind: 'catalog',
-    currentResolvedAudioQuality: 'flac',
+    currentResolvedAudioQuality: options.currentResolvedAudioQuality ?? 'flac',
     currentResolvedAudioEffect: 'none',
     currentTrackSnapshot: null,
   };
@@ -187,6 +187,61 @@ test('小米投放可复用本机已解析的 FLAC 直链，不重复请求', as
   assert.equal(calls.mp3.length, 0);
 });
 
+test('小米封锁机型不复用本机已缓存的 FLAC 地址，改走 320 MP3 解析', async () => {
+  const cached = 'https://cdn.example/old.flac';
+  const { resolver, calls } = makeResolverFixture('xiaomi', 'flac', {
+    currentAudioUrl: cached,
+    getOutputQualityCeiling: () => '320',
+  });
+  const result = await resolver.resolveAudioUrl({ ...track, audioUrl: cached });
+  assert.equal(result.url, `https://cdn.example/${track.hash}-320.mp3`);
+  assert.equal(result.quality, '320');
+  assert.deepEqual(calls.mp3, [{ hash: track.hash, quality: '320' }]);
+  assert.equal(calls.merge.length, 0);
+});
+
+test('小米封锁机型可复用本机已缓存的 MP3 地址', async () => {
+  const cached = 'https://cdn.example/old.mp3';
+  const { resolver, calls } = makeResolverFixture('xiaomi', 'flac', {
+    currentAudioUrl: cached,
+    currentResolvedAudioQuality: '320',
+    getOutputQualityCeiling: () => '320',
+  });
+  const result = await resolver.resolveAudioUrl({ ...track, audioUrl: cached });
+  assert.equal(result.url, cached);
+  assert.equal(result.quality, '320');
+  assert.equal(calls.mp3.length, 0);
+});
+
+for (const preferred of ['high', 'viper_clear', 'viper_atmos']) {
+  test(`小米非封锁机型偏好 ${preferred} 时优先请求 FLAC 直链并命中`, async () => {
+    const { resolver, calls } = makeResolverFixture('xiaomi', preferred);
+    const result = await resolver.resolveAudioUrl(track);
+    assert.equal(result.url, `https://cdn.example/${track.hash}-flac.flac`);
+    assert.equal(result.quality, 'flac');
+    assert.equal(result.effect, 'none');
+    assert.deepEqual(calls.mp3, [{ hash: track.hash, quality: 'flac' }]);
+    assert.equal(calls.merge.length, 0);
+  });
+
+  test(`小米非封锁机型偏好 ${preferred} 时 FLAC 未命中回退 320 MP3`, async () => {
+    const { resolver, calls } = makeResolverFixture('xiaomi', preferred, {
+      getSongMp3Url: async (hash, quality) =>
+        quality === 'flac'
+          ? { status: 1, url: [`https://cdn.example/${hash}-flac.ogg`] }
+          : { status: 1, url: [`https://cdn.example/${hash}-${quality}.mp3`] },
+    });
+    const result = await resolver.resolveAudioUrl(track);
+    assert.equal(result.url, `https://cdn.example/${track.hash}-320.mp3`);
+    assert.equal(result.quality, '320');
+    assert.deepEqual(
+      calls.mp3.map((call) => call.quality),
+      ['flac', '320'],
+    );
+    assert.equal(calls.merge.length, 0);
+  });
+}
+
 test('本机播放保持既有聚合取址路径，不调用 /song/url MP3 分支', async () => {
   const { resolver, calls } = makeResolverFixture('local');
   await resolver.resolveAudioUrl({ ...track, audioUrl: undefined });
@@ -202,6 +257,14 @@ test('小米音箱播放偏好 128 时优先取 128 MP3，且 320 失败时回�
   assert.deepEqual(calls.mp3, [{ hash: track.hash, quality: '128' }]);
 
   assert.deepEqual(xiaomiShared.xiaomiMp3QualityCandidates('flac'), ['320', '128']);
+  assert.deepEqual(
+    xiaomiShared.xiaomiQualityCandidates('high', false).map((item) => item.quality),
+    ['flac', '320', '128'],
+  );
+  assert.deepEqual(
+    xiaomiShared.xiaomiQualityCandidates('flac', true).map((item) => item.quality),
+    ['320', '128'],
+  );
   assert.equal(xiaomiShared.isMp3AudioUrl('https://x/a.mp3?token=1'), true);
   assert.equal(xiaomiShared.isMp3AudioUrl('https://x/a.ogg?token=1'), false);
 });

@@ -5,20 +5,27 @@
 import type { OutputCapability } from '../../../shared/playbackOutput';
 import type { RemoteBackend, RemoteMediaDriver, SessionDriverContext } from './types';
 import { clampVolume } from './driverUtils';
+import { SessionDriverBase } from './sessionDriverBase';
 
-export abstract class RemoteMediaDriverBase implements RemoteMediaDriver {
+export abstract class RemoteMediaDriverBase extends SessionDriverBase implements RemoteMediaDriver {
   abstract readonly backend: RemoteBackend | null;
   protected abstract readonly protocolLabel: string;
 
-  constructor(protected readonly ctx: SessionDriverContext) {}
+  constructor(ctx: SessionDriverContext) {
+    super(ctx);
+  }
 
   /** 协议层是否禁用进度跳转（默认允许，子类可覆盖如小米公网直链）。 */
   get seekDisabled(): boolean {
     return false;
   }
 
-  get seekCapability(): OutputCapability['seek'] {
+  override get seekCapability(): OutputCapability['seek'] {
     return 'by-time';
+  }
+
+  override get relayedSupported(): boolean {
+    return true;
   }
 
   abstract loadBody(
@@ -58,8 +65,7 @@ export abstract class RemoteMediaDriverBase implements RemoteMediaDriver {
       throw error;
     }
     if (generation !== ctx.commands.current) return;
-    ctx.playing = true;
-    ctx.offlineStreak = 0;
+    ctx.applyPlaybackState({ playing: true, offlineStreak: 0 });
     ctx.emitPlayer('state-change', ctx.statePayload());
   }
 
@@ -70,7 +76,7 @@ export abstract class RemoteMediaDriverBase implements RemoteMediaDriver {
     if (!backend || ctx.link !== 'up') return;
     await backend.pause();
     if (generation !== ctx.commands.current) return;
-    ctx.playing = false;
+    ctx.applyPlaybackState({ playing: false });
     ctx.emitPlayer('state-change', ctx.statePayload());
   }
 
@@ -81,8 +87,7 @@ export abstract class RemoteMediaDriverBase implements RemoteMediaDriver {
     if (!backend) return;
     await backend.stop();
     if (generation !== ctx.commands.current) return;
-    ctx.playing = false;
-    ctx.position = 0;
+    ctx.applyPlaybackState({ playing: false, position: 0 });
     ctx.emitPlayer('state-change', ctx.statePayload());
   }
 
@@ -101,7 +106,7 @@ export abstract class RemoteMediaDriverBase implements RemoteMediaDriver {
       throw error;
     }
     if (generation !== ctx.commands.current) return;
-    ctx.position = time;
+    ctx.applyPlaybackState({ position: time });
     ctx.emitPlayer('seeked', time);
     ctx.emitPlayer('time-update', {
       time,
@@ -127,8 +132,7 @@ export abstract class RemoteMediaDriverBase implements RemoteMediaDriver {
     }
     await backend.setVolume(clamped);
     if (generation !== ctx.commands.current) return;
-    ctx.deviceVolume = clamped;
-    if (ctx.targetId) ctx.volumes.set(ctx.targetId, clamped);
-    ctx.volumeGuardUntil = 0;
+    ctx.applyPlaybackState({ deviceVolume: clamped, volumeGuardUntil: 0 });
+    if (ctx.targetId) ctx.rememberVolume(ctx.targetId, clamped);
   }
 }

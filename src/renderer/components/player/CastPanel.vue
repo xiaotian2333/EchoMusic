@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { vTooltip } from '@/components/ui/tooltip';
 import CastDeviceInfo from './CastDeviceInfo.vue';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
 import Input from '@/components/ui/Input.vue';
@@ -28,7 +28,23 @@ const readXiaomiLoginTipDismissed = (): boolean => {
   }
 };
 const xiaomiLoginTipDismissed = ref(readXiaomiLoginTipDismissed());
+// 登录失效属于新的异常会话：即使曾经手动关闭过未登录提示也要重新提醒。
+// 这里记录本次内存内已关闭的失效文案，保证失效态下关闭按钮有效且不污染持久化关闭逻辑。
+const dismissedXiaomiAuthError = ref<string | null>(null);
+const XIAOMI_AUTH_EXPIRED_PATTERN = /登录态已失效|登录已失效|AUTH_EXPIRED/;
+const xiaomiAuthExpiredError = computed<string | null>(() => {
+  const auth = output.xiaomiAuth;
+  if (!auth || auth.loggedIn) return null;
+  const lastError = typeof auth.lastError === 'string' ? auth.lastError.trim() : '';
+  // 仅匹配明确的登录失效文案，二维码网络失败 / passToken 输错等错误不触发重新提示。
+  return lastError && XIAOMI_AUTH_EXPIRED_PATTERN.test(lastError) ? lastError : null;
+});
+const isXiaomiAuthExpired = computed(() => xiaomiAuthExpiredError.value !== null);
 const dismissXiaomiLoginTip = (): void => {
+  if (isXiaomiAuthExpired.value) {
+    dismissedXiaomiAuthError.value = xiaomiAuthExpiredError.value;
+    return;
+  }
   xiaomiLoginTipDismissed.value = true;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -38,6 +54,13 @@ const dismissXiaomiLoginTip = (): void => {
     // 隐私模式或禁用存储时仅在本次会话内隐藏。
   }
 };
+// 重新登录成功后复位失效提示的关闭记忆，下次登录失效时仍会重新提醒。
+watch(
+  () => Boolean(output.xiaomiAuth?.loggedIn),
+  (loggedIn) => {
+    if (loggedIn) dismissedXiaomiAuthError.value = null;
+  },
+);
 const emit = defineEmits<{ close: [] }>();
 
 // 合并全部远端投放设备（DLNA / AirPlay / 小米音箱）到同一列表，由设备行内的来源 tag 区分。
@@ -48,10 +71,23 @@ const airplayTargets = computed(() =>
   output.visibleTargets.filter((target) => target.protocol === 'airplay'),
 );
 const remoteActive = computed(() => output.snapshot && output.snapshot.protocol !== 'local');
-// 未登录小米提示：用户关闭后持久化记住，不再重复打扰纯 DLNA / AirPlay 用户。
-const showXiaomiLoginTip = computed(
-  () => !xiaomiLoginTipDismissed.value && Boolean(output.xiaomiAuth && !output.xiaomiAuth.loggedIn),
+// 未登录小米提示：用户关闭后持久化记住，不再重复打扰纯 DLNA / AirPlay 用户；
+// 登录失效导致的未登录忽略持久化关闭标记，重新提示直到用户关闭本次提示或重新登录。
+const showXiaomiLoginTip = computed(() => {
+  const auth = output.xiaomiAuth;
+  if (!auth || auth.loggedIn) return false;
+  if (isXiaomiAuthExpired.value) {
+    return dismissedXiaomiAuthError.value !== xiaomiAuthExpiredError.value;
+  }
+  return !xiaomiLoginTipDismissed.value;
+});
+const xiaomiLoginTipTitle = computed(() =>
+  isXiaomiAuthExpired.value ? '小米登录已失效' : '小米音箱未登录',
 );
+const xiaomiLoginTipDetail = computed(() => {
+  if (!isXiaomiAuthExpired.value) return '登录后可投放至小米 / 小爱音箱';
+  return xiaomiAuthExpiredError.value || '小米登录已失效，请重新登录';
+});
 const remoteDeviceCount = computed(() => remoteTargets.value.length);
 const activeProtocolLabel = computed(() => {
   if (output.snapshot?.protocol === 'dlna') return 'DLNA 投放';
@@ -259,8 +295,8 @@ onUnmounted(() => {
 
     <div v-if="showXiaomiLoginTip" class="cast-xiaomi-tip" role="status">
       <span class="cast-xiaomi-tip-text">
-        <strong>小米音箱未登录</strong>
-        <small>登录后可投放至小米 / 小爱音箱</small>
+        <strong>{{ xiaomiLoginTipTitle }}</strong>
+        <small>{{ xiaomiLoginTipDetail }}</small>
       </span>
       <div class="cast-xiaomi-tip-actions">
         <Button variant="secondary" size="xs" @click="goToXiaomiLogin">去登录</Button>

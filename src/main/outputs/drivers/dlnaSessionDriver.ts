@@ -21,7 +21,6 @@ import { RemoteMediaDriverBase } from './remoteMediaDriverBase';
 import {
   DLNA_POLL_LOG_INTERVAL_MS,
   OFFLINE_LIMIT,
-  VOLUME_GUARD_MS,
   describeUrlForLog,
   dlnaConnectErrorMessage,
   dlnaTargetNote,
@@ -34,10 +33,12 @@ import type {
   DlnaDescriptionFailure,
   DlnaDeviceEntry,
   DlnaTarget,
+  RouteMode,
   SessionDriverContext,
 } from './types';
 
 export class DlnaSessionDriver extends RemoteMediaDriverBase {
+  readonly protocol = 'dlna' as const;
   protected readonly protocolLabel = 'DLNA';
   override backend: DlnaBackend | null = null;
 
@@ -62,6 +63,10 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
   }
 
   get scanning(): boolean {
+    return this.scanningFlag;
+  }
+
+  override get scanningActive(): boolean {
     return this.scanningFlag;
   }
 
@@ -265,30 +270,26 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
         ? Number(localState?.timePos)
         : 0;
     const handoffWasPlaying = Boolean(localState?.playing) && !localState?.paused;
-    ctx.savedLocalVolume = localState?.volume ?? ctx.savedLocalVolume;
     try {
       await ctx.deps.local.pause();
     } catch (error) {
       ctx.log('warn', `暂停本机失败: ${String(error)}`);
     }
     if (ctx.shuttingDown) return ctx.canceledConnection();
-    ctx.routeEpoch += 1;
-    ctx.sessionToken += 1;
-    ctx.mode = 'dlna';
-    ctx.link = 'up';
-    ctx.targetId = target.targetId;
-    ctx.targetName = pickDlnaDisplayName(
-      { name: loaded.friendlyName, server: target.server },
-      target.displayName,
-    );
+    ctx.beginRouteSession({
+      mode: 'dlna',
+      targetId: target.targetId,
+      targetName: pickDlnaDisplayName(
+        { name: loaded.friendlyName, server: target.server },
+        target.displayName,
+      ),
+      volume,
+      savedLocalVolume: localState?.volume,
+      withMediaSession: true,
+      volumeGuard: true,
+    });
     this.device = loaded;
     this.sinkInfo = sink;
-    ctx.deviceVolume = volume;
-    ctx.volumeGuardUntil = ctx.now() + VOLUME_GUARD_MS;
-    ctx.playing = false;
-    ctx.takenOver = false;
-    ctx.offlineStreak = 0;
-    ctx.mediaSessionId = `dlna:${ctx.routeEpoch}`;
     const backendBus = new EventEmitter();
     const backend = new DlnaBackend({
       descriptionUrl: loaded.descriptionUrl,
@@ -305,8 +306,8 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     this.backend = backend;
     const token = ctx.sessionToken;
     backendBus.on('playback-ended', (payload: { trackGeneration?: number } | undefined) => {
-      if (token !== ctx.sessionToken || ctx.link !== 'up') return;
-      ctx.playing = false;
+      if (token !== ctx.sessionToken || ctx.link !== 'up' || backend !== this.backend) return;
+      ctx.applyPlaybackState({ playing: false });
       ctx.emitPlayer('state-change', ctx.statePayload());
       ctx.emitPlayer('playback-end', 'eof', {
         trackSeq: ctx.playerEventTrackSeq(payload?.trackGeneration),
@@ -314,9 +315,9 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       });
     });
     backendBus.on('taken-over', () => {
-      if (token !== ctx.sessionToken) return;
-      ctx.takenOver = true;
-      ctx.diagnostics = '设备已被其他控制端接管，已停止自动推进';
+      if (token !== ctx.sessionToken || backend !== this.backend) return;
+      ctx.applyPlaybackState({ takenOver: true });
+      ctx.setDiagnostics('设备已被其他控制端接管，已停止自动推进');
       ctx.publish();
     });
     this.targets.set(target.targetId, {
@@ -333,8 +334,9 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       upc: loaded.upc || target.upc,
       presentationUrl: loaded.presentationUrl || target.presentationUrl,
     });
-    ctx.diagnostics =
-      volume == null ? '已连接，未能读取设备音量' : '已连接。本机音效不会作用在 DLNA 原曲上';
+    ctx.setDiagnostics(
+      volume == null ? '已连接，未能读取设备音量' : '已连接。本机音效不会作用在 DLNA 原曲上',
+    );
     await this.startObserve(loaded, av.eventSubUrl, allowed, token);
     if (ctx.shuttingDown) return ctx.canceledConnection();
     if (handoffUrl) {
@@ -359,11 +361,13 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
           return result;
         });
         if (ctx.shuttingDown) return ctx.canceledConnection();
-        ctx.diagnostics = handoff
-          ? handoffWasPlaying
-            ? '已连接并开始投放当前歌曲'
-            : '已连接，当前歌曲已发送到设备'
-          : '已连接';
+        ctx.setDiagnostics(
+          handoff
+            ? handoffWasPlaying
+              ? '已连接并开始投放当前歌曲'
+              : '已连接，当前歌曲已发送到设备'
+            : '已连接',
+        );
       } catch (error) {
         if (ctx.shuttingDown) return ctx.canceledConnection();
         if (generation !== ctx.commands.current) return { ok: true };
@@ -374,13 +378,11 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
         );
         await ctx.stopRemote(false);
         if (ctx.shuttingDown) return ctx.canceledConnection();
-        ctx.mode = 'local';
-        ctx.link = 'up';
-        ctx.targetId = null;
-        ctx.targetName = '';
         this.sinkInfo = null;
-        ctx.deviceVolume = localState?.volume ?? ctx.deviceVolume;
-        ctx.diagnostics = `投放失败：${message}，已继续本机播放`;
+        ctx.rollbackRouteToLocal({
+          deviceVolume: localState?.volume ?? ctx.deviceVolume,
+          diagnostics: `投放失败：${message}，已继续本机播放`,
+        });
         try {
           if (handoffPosition > 0) await ctx.deps.local.seek(handoffPosition);
           if (!ctx.shuttingDown && handoffWasPlaying) await ctx.deps.local.play();
@@ -464,10 +466,12 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
         ctx.link !== 'up'
       )
         return;
-      ctx.position = state.positionSec;
-      ctx.duration = state.durationSec ?? ctx.duration;
-      ctx.trackSeq = state.trackGeneration;
-      ctx.playing = state.state === 'playing';
+      ctx.applyPlaybackState({
+        position: state.positionSec,
+        duration: state.durationSec ?? ctx.duration,
+        trackSeq: state.trackGeneration,
+        playing: state.state === 'playing',
+      });
       if (ctx.trackSeq > 0) {
         ctx.emitPlayer('time-update', {
           time: ctx.position,
@@ -510,7 +514,7 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
         { InstanceID: '0' },
       );
       if (token !== ctx.sessionToken || ctx.link !== 'up') return;
-      ctx.offlineStreak = 0;
+      ctx.applyPlaybackState({ offlineStreak: 0 });
       backend.observeTransport({
         transportState: transport.CurrentTransportState,
         positionSec: parseUpnpTime(position.RelTime),
@@ -519,10 +523,12 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       });
       const state = await backend.getState();
       if (ctx.shuttingDown || token !== ctx.sessionToken || backend !== this.backend) return;
-      ctx.position = state.positionSec;
-      ctx.duration = state.durationSec ?? ctx.duration;
-      ctx.trackSeq = state.trackGeneration;
-      ctx.playing = state.state === 'playing';
+      ctx.applyPlaybackState({
+        position: state.positionSec,
+        duration: state.durationSec ?? ctx.duration,
+        trackSeq: state.trackGeneration,
+        playing: state.state === 'playing',
+      });
       this.logDlnaPollState(
         transport.CurrentTransportState,
         position.RelTime,
@@ -539,8 +545,8 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     } catch (error) {
       if (token !== ctx.sessionToken) return;
       if (!isTransportOffline(error)) return;
-      ctx.offlineStreak += 1;
-      if (ctx.offlineStreak >= OFFLINE_LIMIT) await ctx.loseLink('device-offline');
+      const streak = ctx.notePollFailure();
+      if (streak >= OFFLINE_LIMIT) await ctx.loseLink('device-offline');
     }
   }
 
@@ -574,7 +580,7 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       backend !== this.backend
     )
       return null;
-    ctx.takenOver = false;
+    ctx.applyPlaybackState({ takenOver: false });
     await backend.setTrackMeta(ctx.trackMeta);
     if (ctx.shuttingDown || generation !== ctx.commands.current || backend !== this.backend)
       return null;
@@ -587,16 +593,18 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       await backend.stop().catch(() => undefined);
       return null;
     }
-    ctx.originalUrl = url;
-    ctx.position = 0;
-    ctx.duration = loaded.duration;
-    ctx.trackSeq = loaded.seq;
-    ctx.playerTrackSeq =
-      playerTrackSeqOverride != null && playerTrackSeqOverride > 0
-        ? playerTrackSeqOverride
-        : loaded.seq;
-    ctx.playing = false;
-    ctx.sourceStale = false;
+    ctx.applyPlaybackState({
+      originalUrl: url,
+      position: 0,
+      duration: loaded.duration,
+      trackSeq: loaded.seq,
+      playerTrackSeq:
+        playerTrackSeqOverride != null && playerTrackSeqOverride > 0
+          ? playerTrackSeqOverride
+          : loaded.seq,
+      playing: false,
+      sourceStale: false,
+    });
     ctx.publish();
     return loaded;
   }
@@ -628,7 +636,7 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
       ctx.mediaSessionId,
     );
     if (!registered) throw new Error('媒体中转没有启动');
-    ctx.activeToken = registered.token;
+    ctx.applyPlaybackState({ activeToken: registered.token });
     return registered.url;
   }
 
@@ -657,7 +665,26 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     this.renewTimer = null;
   }
 
-  async dropSubscription(): Promise<void> {
+  override async onLoseLink(): Promise<void> {
+    await this.dropSubscription();
+  }
+
+  override onShutdown(): void {
+    this.disarmPendingCallback();
+  }
+
+  override diagnosticsOnEmptyScan(requester: RouteMode): string | null {
+    if (requester !== 'airplay') return null;
+    if (this.targetCount > 0) {
+      return '未发现 AirPlay 设备，请确认设备在同一局域网且 AirPlay 接收器已开启';
+    }
+    return (
+      this.failureDiagnosticsText() ||
+      '未发现 AirPlay / DLNA 设备，请确认设备在同一局域网且 AirPlay 接收器已允许当前网络访问'
+    );
+  }
+
+  private async dropSubscription(): Promise<void> {
     const { ctx } = this;
     this.disarmPendingCallback();
     const current = this.subscription;
@@ -672,7 +699,7 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     }
   }
 
-  disarmPendingCallback(): void {
+  private disarmPendingCallback(): void {
     if (!this.pendingCallbackToken) return;
     this.ctx.deps.gena?.disarmToken(this.pendingCallbackToken);
     this.pendingCallbackToken = null;

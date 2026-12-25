@@ -22,11 +22,11 @@ import type {
   CancelableTimer,
   SessionDriverContext,
 } from './types';
+import { SessionDriverBase } from './sessionDriverBase';
 
-export class AirplaySessionDriver {
+export class AirplaySessionDriver extends SessionDriverBase {
   readonly protocol = 'airplay' as const;
 
-  private readonly ctx: SessionDriverContext;
   private readonly targets = new Map<string, AirplayTarget>();
   private scanFlight: Promise<void> | null = null;
   private connecting = false;
@@ -40,11 +40,11 @@ export class AirplaySessionDriver {
   private readonly tapStatsTimers = new Set<CancelableTimer>();
 
   constructor(ctx: SessionDriverContext) {
-    this.ctx = ctx;
+    super(ctx);
   }
 
-  get format(): string {
-    return this.formatValue;
+  override get actualFormat(): string | null {
+    return this.formatValue || null;
   }
 
   get targetCount(): number {
@@ -55,9 +55,17 @@ export class AirplaySessionDriver {
     return this.scanFlight !== null;
   }
 
+  override get scanningActive(): boolean {
+    return this.scanFlight !== null;
+  }
+
   /** 使进行中的扫描 token 失效（关闭开关或退出应用时调用）。 */
   invalidateScan(): void {
     this.scanToken += 1;
+  }
+
+  override onShutdown(): void {
+    this.invalidateScan();
   }
 
   /** 宿主开关 enabled 变化时同步扫描 token / 补扫标记（不改 diagnostics，由宿主处理）。 */
@@ -145,7 +153,7 @@ export class AirplaySessionDriver {
     if (!ctx.wantsScan) return;
     if (this.connecting) return;
     if (this.scanFlight || !ctx.deps.airplay?.available) return;
-    ctx.diagnostics = '正在搜索投放设备...';
+    ctx.setDiagnostics('正在搜索投放设备...');
     ctx.publish();
     const token = ++this.scanToken;
     const flight = this.scanDevices(token);
@@ -186,7 +194,7 @@ export class AirplaySessionDriver {
           pruneMissing: false,
         });
         if (stats.accepted > 0) {
-          ctx.diagnostics = `已发现 ${stats.accepted} 台 AirPlay 设备，仍在搜索...`;
+          ctx.setDiagnostics(`已发现 ${stats.accepted} 台 AirPlay 设备，仍在搜索...`);
           ctx.publish();
         }
       };
@@ -206,26 +214,21 @@ export class AirplaySessionDriver {
         ctx.deps.runAirplayDiagnostics?.();
       }
       if (stats.accepted > 0) {
-        ctx.diagnostics = `已发现 ${stats.accepted} 台 AirPlay 设备`;
+        ctx.setDiagnostics(`已发现 ${stats.accepted} 台 AirPlay 设备`);
       } else if (stats.found > 0 && stats.filteredLocal === stats.found) {
-        ctx.diagnostics = `仅发现本机 AirPlay，已隐藏`;
-      } else if (stats.found === 0 && ctx.getDlnaTargetCount() === 0) {
-        // 描述读取失败时优先说明真实原因，否则用户只会看到「没有找到设备」。
-        ctx.diagnostics =
-          ctx.getDlnaFailureDiagnostics() ||
-          '未发现 AirPlay / DLNA 设备，请确认设备在同一局域网且 AirPlay 接收器已允许当前网络访问';
+        ctx.setDiagnostics(`仅发现本机 AirPlay，已隐藏`);
       } else if (stats.found === 0) {
-        ctx.diagnostics = '未发现 AirPlay 设备，请确认设备在同一局域网且 AirPlay 接收器已开启';
+        ctx.setDiagnostics(ctx.emptyScanDiagnostics('airplay'));
       }
       ctx.publish();
     } catch (error) {
       if (!this.isCurrentScan(token)) return;
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes('命令超时')) {
-        ctx.diagnostics = 'AirPlay 搜索仍在后台进行，可稍后刷新';
+        ctx.setDiagnostics('AirPlay 搜索仍在后台进行，可稍后刷新');
         ctx.log('info', `AirPlay 发现未在本轮刷新内完成: ${message}`);
       } else {
-        ctx.diagnostics = `AirPlay 发现失败: ${message}`;
+        ctx.setDiagnostics(`AirPlay 发现失败: ${message}`);
         ctx.log('warn', ctx.diagnostics);
       }
       ctx.publish();
@@ -327,20 +330,21 @@ export class AirplaySessionDriver {
       'info',
       `AirPlay 连接成功: ${formatAirplayTarget(target)}, pcmPort=${port}, format=${result.format || 'unknown'}, elapsed=${Math.round((ctx.now() - startedAt) / 1000)}s`,
     );
-    ctx.routeEpoch += 1;
-    ctx.mode = 'airplay';
-    ctx.link = 'up';
-    ctx.targetId = target.targetId;
-    ctx.targetName = target.displayName;
+    ctx.beginRouteSession({
+      mode: 'airplay',
+      targetId: target.targetId,
+      targetName: target.displayName,
+      volume: initialVolume,
+      savedLocalVolume: ctx.deps.local.getState()?.volume,
+    });
     this.formatValue = result.format || 'ALAC 44100Hz 16-bit stereo; input i16';
     this.paused = false;
-    ctx.savedLocalVolume = ctx.deps.local.getState()?.volume ?? ctx.savedLocalVolume;
-    ctx.volumes.set(target.targetId, initialVolume);
-    ctx.deviceVolume = initialVolume;
-    ctx.diagnostics =
-      'AirPlay 发送已连接。传输是 16-bit，不会保留 24-bit 源；歌词延迟只按发送缓冲估算';
-    this.startWatch(ctx.sessionToken + 1);
-    ctx.sessionToken += 1;
+    ctx.rememberVolume(target.targetId, initialVolume);
+    ctx.setDiagnostics(
+      'AirPlay 发送已连接。传输是 16-bit，不会保留 24-bit 源；歌词延迟只按发送缓冲估算',
+    );
+    // sessionToken 已在 beginRouteSession 内递增，监视器直接绑定新 token，杜绝旧顺序下的错位。
+    this.startWatch(ctx.sessionToken);
     this.scheduleTapStats('连接后 2s', 2000);
     ctx.publish();
     return { ok: true };
@@ -451,8 +455,8 @@ export class AirplaySessionDriver {
     const clamped = clampVolume(volume);
     await this.requireAirplay().setVolume(clamped);
     if (ctx.shuttingDown || token !== ctx.sessionToken) return;
-    if (ctx.targetId) ctx.volumes.set(ctx.targetId, clamped);
-    ctx.deviceVolume = clamped;
+    ctx.rememberVolume(ctx.targetId ?? '', clamped);
+    ctx.applyPlaybackState({ deviceVolume: clamped });
   }
 
   private startWatch(token: number): void {
@@ -476,13 +480,10 @@ export class AirplaySessionDriver {
   private async loseBody(reason: string): Promise<void> {
     const { ctx } = this;
     if (ctx.mode !== 'airplay' || ctx.link === 'lost') return;
-    ctx.link = 'lost';
-    ctx.playing = false;
     this.paused = true;
-    ctx.sessionToken += 1;
+    ctx.setLinkLost('AirPlay 已断开，已暂停。不会自动改从本机扬声器播出');
     ctx.commands.bump();
     ctx.stopTimers();
-    ctx.diagnostics = 'AirPlay 已断开，已暂停。不会自动改从本机扬声器播出';
     for (const stop of [
       () => ctx.deps.local.setAirplayTap?.(0, false),
       () => ctx.deps.local.pause(),

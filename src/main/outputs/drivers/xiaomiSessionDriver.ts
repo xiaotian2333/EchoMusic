@@ -12,10 +12,16 @@ import type {
 import { XiaomiBackend } from '../../mediaTransport/xiaomiAdapter';
 import { isXiaomiNoFlacHardware, type XiaomiDeviceInfo } from '../../../shared/xiaomiCast';
 import { RemoteMediaDriverBase } from './remoteMediaDriverBase';
-import { OFFLINE_LIMIT, VOLUME_GUARD_MS, clampVolume, xiaomiTargetNote } from './driverUtils';
-import type { CancelableTimer, SessionDriverContext, XiaomiTarget } from './types';
+import { OFFLINE_LIMIT, clampVolume, xiaomiTargetNote } from './driverUtils';
+import type {
+  CancelableTimer,
+  SessionDriverContext,
+  SessionPlaybackPatch,
+  XiaomiTarget,
+} from './types';
 
 export class XiaomiSessionDriver extends RemoteMediaDriverBase {
+  readonly protocol = 'xiaomi' as const;
   protected readonly protocolLabel = '小米音箱';
   override backend: XiaomiBackend | null = null;
 
@@ -43,6 +49,10 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
   }
 
   get refreshing(): boolean {
+    return this.refreshingFlag;
+  }
+
+  override get scanningActive(): boolean {
     return this.refreshingFlag;
   }
 
@@ -112,14 +122,20 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     return this.refreshFlight;
   }
 
-  /** 登录态变化后刷新目标并广播给渲染层。 */
+  /** 登录态变化后刷新目标并广播给渲染层；活跃小米会话失权时立即断链。 */
   notifyAuthChanged(): void {
     const { ctx } = this;
     if (ctx.shuttingDown) return;
-    if (!ctx.deps.xiaomiAuthStatus?.()?.loggedIn) {
+    const auth = ctx.deps.xiaomiAuthStatus?.();
+    if (!auth?.loggedIn) {
       this.targets.clear();
+      // 活跃小米会话失去登录态：立即断链并明确提示登录失效，不再等约 6 秒轮询后误报 device-offline。
+      if (ctx.mode === 'xiaomi' && ctx.link === 'up') {
+        void ctx.loseLink('auth-expired');
+        return;
+      }
     }
-    if (ctx.wantsScan && ctx.deps.xiaomiAuthStatus?.()?.loggedIn) {
+    if (ctx.wantsScan && auth?.loggedIn) {
       void this.refreshDevices();
     }
     ctx.publish();
@@ -237,9 +253,8 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       (localState?.duration ?? 0) > 0
     ) {
       // trackMeta 异步到达前先借用本机播放器时长，保证接管时的偏移 seek 可计算。
-      ctx.trackMeta = { ...ctx.trackMeta, durationMs: Number(localState?.duration) * 1000 };
+      ctx.updateTrackMeta({ durationMs: Number(localState?.duration) * 1000 });
     }
-    ctx.savedLocalVolume = localState?.volume ?? ctx.savedLocalVolume;
     try {
       await ctx.deps.local.pause();
     } catch (error) {
@@ -247,20 +262,18 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     }
     if (ctx.shuttingDown) return ctx.canceledConnection();
 
-    ctx.routeEpoch += 1;
-    ctx.sessionToken += 1;
-    ctx.mode = 'xiaomi';
-    ctx.link = 'up';
-    ctx.targetId = target.targetId;
-    ctx.targetName = target.displayName || '小米音箱';
-    ctx.deviceVolume = volume ?? clampVolume(localState?.volume ?? DEFAULT_PLAYER_VOLUME);
-    ctx.volumeGuardUntil = ctx.now() + VOLUME_GUARD_MS;
-    ctx.playing = false;
-    ctx.takenOver = false;
-    ctx.offlineStreak = 0;
-    ctx.activeToken = null;
-    ctx.mediaSessionId = `xiaomi:${ctx.routeEpoch}`;
+    ctx.beginRouteSession({
+      mode: 'xiaomi',
+      targetId: target.targetId,
+      targetName: target.displayName || '小米音箱',
+      volume: volume ?? clampVolume(localState?.volume ?? DEFAULT_PLAYER_VOLUME),
+      savedLocalVolume: localState?.volume,
+      withMediaSession: true,
+      volumeGuard: true,
+    });
     const backendBus = new EventEmitter();
+    // 回调在 backend 构造完成后异步触发，闭包引用 backend 做实例隔离，杜绝旧 backend 污染新会话。
+    const token = ctx.sessionToken;
     const backend = new XiaomiBackend({
       targetId: target.targetId,
       hardware: target.hardware || target.model,
@@ -276,20 +289,20 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       log: (level: 'info' | 'warn' | 'error', message: string) => ctx.log(level, message),
       getDeliveryMode: () => ctx.deps.xiaomiDeliveryMode?.() ?? 'auto',
       onPlaybackError: (message: string) => {
-        if (ctx.mode !== 'xiaomi') return;
-        ctx.diagnostics = message;
+        if (token !== ctx.sessionToken || ctx.mode !== 'xiaomi' || backend !== this.backend) return;
+        ctx.setDiagnostics(message);
         ctx.emitPlayer('error', { code: 'output-xiaomi-play-failed', message });
         ctx.publish();
       },
-      onActiveTokenChange: (token: string | null) => {
-        if (ctx.mode === 'xiaomi') ctx.activeToken = token;
+      onActiveTokenChange: (tokenValue: string | null) => {
+        if (token !== ctx.sessionToken || ctx.mode !== 'xiaomi' || backend !== this.backend) return;
+        ctx.applyPlaybackState({ activeToken: tokenValue });
       },
     });
     this.backend = backend;
-    const token = ctx.sessionToken;
     backendBus.on('playback-ended', (payload: { trackGeneration?: number } | undefined) => {
-      if (token !== ctx.sessionToken || ctx.link !== 'up') return;
-      ctx.playing = false;
+      if (token !== ctx.sessionToken || ctx.link !== 'up' || backend !== this.backend) return;
+      ctx.applyPlaybackState({ playing: false });
       ctx.emitPlayer('state-change', ctx.statePayload());
       ctx.emitPlayer('playback-end', 'eof', {
         trackSeq: ctx.playerEventTrackSeq(payload?.trackGeneration),
@@ -304,15 +317,14 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     this.positionTimer = ctx.schedule(() => this.tickPosition(), 270);
     this.lastPublishedSeek = '';
     this.lastPublishedRelayed = undefined;
-    ctx.diagnostics = this.deliveryDiagnosticsText();
+    ctx.setDiagnostics(this.deliveryDiagnosticsText());
 
     if (handoffUrl) {
       if (initialMedia?.mime || initialMedia?.durationMs) {
-        ctx.trackMeta = {
-          ...ctx.trackMeta,
+        ctx.updateTrackMeta({
           mime: initialMedia.mime ?? ctx.trackMeta.mime,
           durationMs: initialMedia.durationMs ?? ctx.trackMeta.durationMs,
-        };
+        });
       }
       const generation = ctx.commands.bump();
       const handoffTrackSeq =
@@ -331,7 +343,6 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
             handoffPosition > 0.5 ? handoffPosition : undefined,
           );
           if (!result || ctx.shuttingDown || generation !== ctx.commands.current) return null;
-          if (ctx.shuttingDown || generation !== ctx.commands.current) return null;
           if (handoffWasPlaying && !ctx.takenOver) {
             await this.playBody(generation);
           } else if (!handoffWasPlaying && !ctx.takenOver) {
@@ -341,11 +352,13 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
           return result;
         });
         if (ctx.shuttingDown) return ctx.canceledConnection();
-        ctx.diagnostics = handoff
-          ? handoffWasPlaying
-            ? `已连接并开始投放当前歌曲（${this.deliveryLabel()}）`
-            : `已连接，当前歌曲已发送至音箱并保持暂停待命（${this.deliveryLabel()}）`
-          : this.deliveryDiagnosticsText();
+        ctx.setDiagnostics(
+          handoff
+            ? handoffWasPlaying
+              ? `已连接并开始投放当前歌曲（${this.deliveryLabel()}）`
+              : `已连接，当前歌曲已发送至音箱并保持暂停待命（${this.deliveryLabel()}）`
+            : this.deliveryDiagnosticsText(),
+        );
       } catch (error) {
         if (ctx.shuttingDown) return ctx.canceledConnection();
         if (generation !== ctx.commands.current) return { ok: true };
@@ -356,12 +369,10 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
         );
         await ctx.stopRemote(false);
         if (ctx.shuttingDown) return ctx.canceledConnection();
-        ctx.mode = 'local';
-        ctx.link = 'up';
-        ctx.targetId = null;
-        ctx.targetName = '';
-        ctx.deviceVolume = localState?.volume ?? ctx.deviceVolume;
-        ctx.diagnostics = `投放失败：${message}，已继续本机播放`;
+        ctx.rollbackRouteToLocal({
+          deviceVolume: localState?.volume ?? ctx.deviceVolume,
+          diagnostics: `投放失败：${message}，已继续本机播放`,
+        });
         try {
           if (handoffPosition > 0) await ctx.deps.local.seek(handoffPosition);
           if (!ctx.shuttingDown && handoffWasPlaying) await ctx.deps.local.play();
@@ -396,7 +407,7 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     ) {
       return;
     }
-    ctx.position = backend.currentPositionSec();
+    ctx.applyPlaybackState({ position: backend.currentPositionSec() });
     ctx.emitPlayer('time-update', {
       time: ctx.position,
       trackSeq: ctx.playerEventTrackSeq(),
@@ -432,7 +443,7 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       ) {
         return;
       }
-      ctx.offlineStreak = 0;
+      ctx.applyPlaybackState({ offlineStreak: 0 });
       if (sample.status !== this.lastStatusCode || ctx.now() - this.lastStatusLogAt > 30_000) {
         this.lastStatusCode = sample.status;
         this.lastStatusLogAt = ctx.now();
@@ -459,14 +470,17 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       }
       const wasPlaying = ctx.playing;
       const volumeBefore = ctx.deviceVolume;
-      ctx.position = state.positionSec;
-      ctx.duration = state.durationSec ?? ctx.duration;
-      ctx.trackSeq = state.trackGeneration;
-      ctx.playing = state.state === 'playing';
-      ctx.activeToken = backend.activeToken;
+      const patch: SessionPlaybackPatch = {
+        position: state.positionSec,
+        duration: state.durationSec ?? ctx.duration,
+        trackSeq: state.trackGeneration,
+        playing: state.state === 'playing',
+        activeToken: backend.activeToken,
+      };
       if (sample.volume != null && ctx.now() >= ctx.volumeGuardUntil) {
-        ctx.deviceVolume = sample.volume;
+        patch.deviceVolume = sample.volume;
       }
+      ctx.applyPlaybackState(patch);
       if (ctx.trackSeq > 0) {
         ctx.emitPlayer('time-update', {
           time: ctx.position,
@@ -486,12 +500,17 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       }
     } catch (error) {
       if (token !== ctx.sessionToken || ctx.mode !== 'xiaomi') return;
-      ctx.offlineStreak += 1;
-      ctx.log(
-        'warn',
-        `小米音箱状态轮询失败 (${ctx.offlineStreak}/${OFFLINE_LIMIT}): ${error instanceof Error ? error.message : String(error)}`,
-      );
-      if (ctx.offlineStreak >= OFFLINE_LIMIT) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        ctx.deps.xiaomiAuthStatus?.()?.loggedIn === false ||
+        /AUTH_EXPIRED|登录态已失效|登录已失效/.test(message)
+      ) {
+        await ctx.loseLink('auth-expired');
+        return;
+      }
+      const streak = ctx.notePollFailure();
+      ctx.log('warn', `小米音箱状态轮询失败 (${streak}/${OFFLINE_LIMIT}): ${message}`);
+      if (streak >= OFFLINE_LIMIT) {
         await ctx.loseLink('device-offline');
       }
     } finally {
@@ -515,37 +534,42 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     if (requestId != null && requestId !== generation) return null;
     const backend = this.backend;
     await backend.setTrackMeta(ctx.trackMeta);
+    if (ctx.shuttingDown || generation !== ctx.commands.current || backend !== this.backend)
+      return null;
     if (startPositionSec != null && startPositionSec > 0.5) {
       backend.prepareStartPosition(startPositionSec);
     }
-    backend.setSourceHint({ mime: ctx.trackMeta.mime ?? undefined, relayed: true });
+    // XiaomiBackend 的 setSourceHint 只消费 mime，relayed 能力由 loadAt 后的 activeToken 决定。
+    backend.setSourceHint({ mime: ctx.trackMeta.mime ?? undefined });
     // XiaomiBackend.loadMkv 忽略分轨 id 统一走 loadAt；分轨在小米端由上游直链承载。
     const loaded =
       trackId != null && trackId > 0 ? await backend.loadMkv(url) : await backend.load(url);
-    if (!loaded || generation !== ctx.commands.current) {
+    if (!loaded || generation !== ctx.commands.current || backend !== this.backend) {
       await backend.stop().catch(() => undefined);
       return null;
     }
-    ctx.activeToken = backend.activeToken;
-    ctx.originalUrl = url;
-    ctx.position = backend.currentPositionSec();
-    ctx.duration = loaded.duration;
-    ctx.trackSeq = loaded.seq;
-    ctx.playerTrackSeq =
-      playerTrackSeqOverride != null && playerTrackSeqOverride > 0
-        ? playerTrackSeqOverride
-        : loaded.seq;
-    ctx.playing = false;
-    ctx.sourceStale = false;
+    ctx.applyPlaybackState({
+      activeToken: backend.activeToken,
+      originalUrl: url,
+      position: backend.currentPositionSec(),
+      duration: loaded.duration,
+      trackSeq: loaded.seq,
+      playerTrackSeq:
+        playerTrackSeqOverride != null && playerTrackSeqOverride > 0
+          ? playerTrackSeqOverride
+          : loaded.seq,
+      playing: false,
+      sourceStale: false,
+    });
     // loadAt 会改变投递方式（公网直链 vs 中转），同步刷新诊断文案并立即发布最新 seek/relayed 能力，
     // 避免空载连接后点播公网歌曲、直链/本地互切或改 deliveryMode 后渲染层能力长期滞后。
-    ctx.diagnostics = this.deliveryDiagnosticsText();
+    ctx.setDiagnostics(this.deliveryDiagnosticsText());
     ctx.publish();
     return loaded;
   }
 
-  /** 宿主 publish 时同步已发布的 seek/relayed 基线，供轮询差分判断使用。 */
-  notePublished(): void {
+  /** 宿主 publish 钩子：同步已发布的 seek/relayed 基线，供轮询差分判断使用。 */
+  override onPublished(): void {
     if (this.ctx.mode !== 'xiaomi' || !this.backend) return;
     this.lastPublishedSeek = this.backend.seekCapability;
     this.lastPublishedRelayed = Boolean(this.ctx.activeToken);
@@ -564,8 +588,7 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
       try {
         await this.backend.stop();
       } catch (error) {
-        // 保持原 OutputHost.stopRemote 的历史日志文案不变。
-        this.ctx.log('warn', `停止 DLNA 失败: ${String(error)}`);
+        this.ctx.log('warn', `停止小米音箱失败: ${String(error)}`);
       }
     }
     this.backend = null;

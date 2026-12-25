@@ -3071,3 +3071,77 @@ test('下一首解析空地址或抛异常时不逐 tick 重试刷屏', async ()
     1,
   );
 });
+
+test('输出协议纳入无缝预准备失效键，协议切换后超时抑制键失效并允许重试', async () => {
+  const e = setup({ resolve: async () => ({ url: '' }) });
+  const localKey = e.manager.getGaplessInvalidationKey();
+  assert.match(localKey, /\|local$/);
+  e.setOutputProtocol('airplay');
+  const airplayKey = e.manager.getGaplessInvalidationKey();
+  assert.notEqual(airplayKey, localKey);
+  assert.match(airplayKey, /\|airplay$/);
+  e.setOutputProtocol('local');
+  assert.equal(e.manager.getGaplessInvalidationKey(), localKey);
+
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.audioResolves.filter((item) => item.trackId === 'b').length, 1);
+
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(
+    e.calls.audioResolves.filter((item) => item.trackId === 'b').length,
+    1,
+    '同协议同一上下文不重复解析',
+  );
+
+  // 协议变化使 attemptKey 改变，旧的 timedOutGaplessPrepareKey 不再拦截。
+  e.setOutputProtocol('airplay');
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(
+    e.calls.audioResolves.filter((item) => item.trackId === 'b').length,
+    2,
+    '协议切换后应允许重新预准备',
+  );
+});
+
+test('player store 在输出协议切换时主动清理本地无缝预准备', () => {
+  const source = readFileSync(
+    new URL('../src/renderer/stores/player.ts', import.meta.url),
+    'utf8',
+  ).replace(/\r\n/g, '\n');
+  const start = source.indexOf('      const unsubscribeGaplessQueueDecision =');
+  const end = source.indexOf('      const unsubscribePendingSourceRefresh =', start);
+  assert.ok(start >= 0 && end > start);
+  const sliceCode = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  let cleared = 0;
+  const playbackManager = {
+    getGaplessInvalidationKey: () => 'stable-key',
+    clearGaplessPreparedSource: () => {
+      cleared++;
+    },
+  };
+  const outputStore = reactive({ snapshot: { protocol: 'local' } });
+  const stop = new Function(
+    'watch',
+    'playbackManager',
+    'outputStore',
+    `${sliceCode}; return () => { unsubscribeGaplessQueueDecision(); unsubscribeGaplessOutputProtocol(); };`,
+  )(watch, playbackManager, outputStore);
+  try {
+    assert.equal(cleared, 0);
+    outputStore.snapshot = { protocol: 'local' };
+    assert.equal(cleared, 0, '协议值未变化不重复清理');
+    outputStore.snapshot = { protocol: 'xiaomi' };
+    assert.equal(cleared, 1);
+    outputStore.snapshot = { protocol: 'dlna' };
+    assert.equal(cleared, 2);
+    outputStore.snapshot = null;
+    assert.equal(cleared, 3);
+    outputStore.snapshot = { protocol: 'local' };
+    assert.equal(cleared, 3, '回到 local 视为默认协议');
+  } finally {
+    stop();
+  }
+});

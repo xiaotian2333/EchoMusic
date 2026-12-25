@@ -118,7 +118,8 @@ export function detectRemoteLoopRestart(ctx: RemoteLoopRestartContext): boolean 
   if (pos > duration + rewindThreshold && prev >= duration) return true;
 
   // 位置回绕：上一次在结尾窗口内，本次明显回落且落回开头区间（前 15 秒或前 30% 以内）。
-  const tailWindow = duration < 30 ? Math.max(duration * 0.5, duration - 0.5) : 15;
+  // 短曲结尾窗口不超过后半段（上限 15s、下限 1s），避免把整首歌都当成结尾而误判中段抖动。
+  const tailWindow = Math.min(15, Math.max(1, duration * 0.5));
   const startWindow = Math.min(15, duration * 0.3);
   return prev >= duration - tailWindow && prev - pos >= rewindThreshold && pos <= startWindow;
 }

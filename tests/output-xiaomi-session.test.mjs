@@ -160,11 +160,13 @@ async function harness(t, options = {}) {
       this.volumeCalls.push(volume);
     },
     async getPlayStatus() {
-      if (this.failStatus) throw new Error('network down');
+      if (this.failStatus) {
+        throw new Error(typeof this.failStatus === 'string' ? this.failStatus : 'network down');
+      }
       return this.status;
     },
   };
-  const auth = { loggedIn: options.loggedIn ?? true };
+  const auth = { loggedIn: options.loggedIn ?? true, lastError: null };
   const media = new MediaServer({ bindHost: '127.0.0.1', log: () => {} });
   let clock = 1_000_000;
   const host = new OutputHost({
@@ -180,7 +182,7 @@ async function harness(t, options = {}) {
       obtainedAt: 1,
       lockRemainingSec: 0,
       persistentStorage: true,
-      lastError: null,
+      lastError: auth.lastError ?? null,
     }),
     media,
     allowLoopbackRelay: true,
@@ -597,5 +599,186 @@ test('detectRemoteLoopRestart 兼容短音频（<10s）归零循环且不误伤�
     }),
     true,
     '长音频既有判定口径保持有效',
+  );
+});
+
+test('detectRemoteLoopRestart 短曲 10s~29s 结尾窗口不超过后半段，中段回跳不误判 EOF', () => {
+  const baseCtx = {
+    durationSec: 25,
+    pendingCommand: 'none',
+    msSinceLoad: 30_000,
+    msSinceSeek: Number.POSITIVE_INFINITY,
+  };
+  // 旧公式在 duration=25 时 tailWindow=24.5，使 12s -> 2s 的中段位置回跳被误判成 EOF。
+  assert.equal(
+    detectRemoteLoopRestart({ ...baseCtx, previousPositionSec: 12, positionSec: 2 }),
+    false,
+    '25s 短曲第 12s 回跳到 2s 属于中段位置抖动，不得触发 EOF',
+  );
+  assert.equal(
+    detectRemoteLoopRestart({ ...baseCtx, previousPositionSec: 6, positionSec: 0.2 }),
+    false,
+    '25s 短曲前段小跳不得触发 EOF',
+  );
+  assert.equal(
+    detectRemoteLoopRestart({
+      ...baseCtx,
+      durationSec: 20,
+      previousPositionSec: 8,
+      positionSec: 2,
+    }),
+    false,
+    '20s 短曲第 8s 回跳不在结尾窗口内，不得触发 EOF',
+  );
+  assert.equal(
+    detectRemoteLoopRestart({
+      ...baseCtx,
+      durationSec: 20,
+      previousPositionSec: 13,
+      positionSec: 8,
+    }),
+    false,
+    '20s 短曲位置回落幅度不足且未落回开头区间，不得触发 EOF',
+  );
+  assert.equal(
+    detectRemoteLoopRestart({ ...baseCtx, previousPositionSec: 24, positionSec: 0.2 }),
+    true,
+    '短曲结尾贴近曲尾后大幅回落到开头仍应识别为循环 EOF',
+  );
+});
+
+const flushRoute = async () => {
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+
+test('OutputHost.switchSource 小米公网直链中途换源单次推流且不触发禁用 seek', async (t) => {
+  const box = await harness(t, { deliveryMode: 'auto' });
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  assert.ok(await box.host.load('https://cdn.example.com/switch-a.mp3'));
+  assert.equal(box.host.snapshot().capabilities.seek, 'none');
+
+  // 模拟播放推进到 40s 后切音质/换源（公网直链不支持字节偏移 seek）。
+  box.host.applyPlaybackState({ position: 40, playing: true });
+  box.advance(40_000);
+  const beforeCount = box.xiaomi.playUrlCalls.length;
+  box.player.length = 0;
+  const result = await box.host.switchSource('https://cdn.example.com/switch-b.mp3');
+
+  assert.ok(Array.isArray(result), '直链 switchSource 不得失败返回 null');
+  assert.equal(
+    box.xiaomi.playUrlCalls.length - beforeCount,
+    1,
+    '直链换源只推一次流、无二次 seek 重推',
+  );
+  assert.equal(box.xiaomi.playUrlCalls.at(-1).url, 'https://cdn.example.com/switch-b.mp3');
+  assert.equal(box.host.ownsTransport, true);
+  assert.equal(box.host.link, 'up');
+  assert.equal(box.host.snapshot().capabilities.seek, 'none');
+  assert.ok(!box.player.some((event) => event[0] === 'error'), '换源过程不得抛出播放错误事件');
+});
+
+test('OutputHost.switchSource 小米局域网中转直接单次推带偏移流并恢复播放', async (t) => {
+  const box = await harness(t, { deliveryMode: 'relay' });
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  box.host.setTrackMeta({ durationMs: 180_000, mime: 'audio/mpeg' });
+  assert.ok(await box.host.load(`${origin}/relay-switch-a.mp3`));
+
+  // 推进到约 30s：中转 loadBody 应直接按偏移注册代理流，不再先 0 起播再 seek 重推两条流。
+  box.advance(30_000);
+  box.host.applyPlaybackState({ position: 30, playing: true });
+  await box.host.pollOnce();
+  box.host.applyPlaybackState({ position: 30, playing: true });
+
+  const beforeCount = box.xiaomi.playUrlCalls.length;
+  const result = await box.host.switchSource(`${origin}/relay-switch-b.mp3`);
+
+  assert.ok(Array.isArray(result), '中转 switchSource 应成功返回');
+  assert.equal(box.xiaomi.playUrlCalls.length - beforeCount, 1, '中转换源只下发一条偏移流');
+  const relayUrl = box.xiaomi.playUrlCalls.at(-1).url;
+  assert.ok(relayUrl.startsWith('http://127.0.0.1:'), '中转换源下发局域网代理 URL');
+  const expectedOffset = Math.floor((30 / 180) * data.length);
+  const fetched = await httpGet(relayUrl);
+  assert.equal(fetched.status, 200);
+  assert.deepEqual(
+    fetched.body.subarray(0, 16),
+    data.subarray(expectedOffset, expectedOffset + 16),
+    '中转换源首段字节应直接对应约 30s 偏移处',
+  );
+  assert.ok(
+    Math.abs(box.host.position - 30) < 2,
+    `换源后进度应保持在约 30s，实际 ${box.host.position}`,
+  );
+  assert.equal(box.host.playing, true, '换源前在播放则换源后继续播放');
+});
+
+test('小米投放中 notifyAuthChanged 登录失效立即断链并提示登录失效而非设备离线', async (t) => {
+  const box = await harness(t, { localPlaying: true, localPath: `${origin}/keep.mp3` });
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  assert.equal(box.host.link, 'up');
+  box.local.plays = 0;
+  box.outputEvents.length = 0;
+
+  box.auth.loggedIn = false;
+  box.auth.lastError = '小米登录态已失效，请重新扫码登录';
+  box.host.notifyXiaomiAuthChanged();
+  await flushRoute();
+
+  const ended = box.outputEvents.filter((event) => event.type === 'session-ended');
+  assert.equal(ended.length, 1, '登录失效应立即断链一次，无需等待 3 次轮询超时');
+  assert.equal(ended[0].payload.reason, 'auth-expired');
+  assert.match(ended[0].payload.message, /登录.*失效/);
+  assert.match(box.host.diagnostics, /登录.*失效/);
+  assert.equal(box.host.link, 'lost');
+  assert.equal(box.host.snapshot().state, 'paused');
+  assert.equal(box.local.plays, 0, '断链不自动改回本机外放');
+  assert.equal(box.host.targets().filter((item) => item.protocol === 'xiaomi').length, 0);
+});
+
+test('小米轮询直接抛登录态失效错误时首次失败即按 auth-expired 断链', async (t) => {
+  const box = await harness(t);
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  box.outputEvents.length = 0;
+
+  box.xiaomi.failStatus = 'AUTH_EXPIRED: serviceToken expired';
+  await box.host.pollOnce();
+  await flushRoute();
+
+  const ended = box.outputEvents.filter((event) => event.type === 'session-ended');
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].payload.reason, 'auth-expired');
+  assert.match(box.host.diagnostics, /登录已失效|登录态已失效/);
+  assert.equal(box.host.link, 'lost');
+});
+
+test('小米切换设备后旧 backend 的异步回调不能污染新会话', async (t) => {
+  const box = await harness(t);
+  await box.host.refresh();
+  assert.deepEqual(await box.host.connect('mi-spk-1'), { ok: true });
+  const oldBackend = box.host.backend;
+  assert.ok(oldBackend);
+
+  assert.deepEqual(await box.host.connect('mi-spk-2'), { ok: true });
+  box.host.applyPlaybackState({ activeToken: 'token-of-new-session' });
+  const diagnosticsBefore = box.host.diagnostics;
+  box.player.length = 0;
+
+  oldBackend.deps.onPlaybackError?.('旧小米设备迟到的播放失败');
+  oldBackend.deps.onActiveTokenChange?.('stale-token-from-old-device');
+
+  assert.equal(box.host.diagnostics, diagnosticsBefore, '旧 backend 错误不得覆盖新会话诊断文案');
+  assert.equal(
+    box.host.activeToken,
+    'token-of-new-session',
+    '旧 backend token 回调不得覆盖新会话 token',
+  );
+  assert.ok(
+    !box.player.some((event) => event[0] === 'error'),
+    '旧 backend 错误不得向渲染层发播放错误',
   );
 });

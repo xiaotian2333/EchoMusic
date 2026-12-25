@@ -31,11 +31,11 @@ pub fn prune_qr_sessions(map: &mut HashMap<String, QrSession>) {
     map.retain(|_, session| session.created_at.elapsed() < Duration::from_secs(15 * 60));
 }
 
-/// 判断 URL 是否属于小米白名单域名（`xiaomi.com` / `mi.com` 及其子域）。
-/// 严格按域名边界匹配，拒绝 `evilxiaomi.com`、`xiaomi.com.evil.com`
-/// 以及包含用户名/密码的伪装 authority（如 `xiaomi.com@evil.com`）。
+/// 判断 URL 是否属于小米白名单域名（`xiaomi.com` / `mi.com` 及其子域）且使用 HTTPS。
+/// 仅允许 `https`，拒绝明文 `http` 降级；严格按域名边界匹配，拒绝 `evilxiaomi.com`、
+/// `xiaomi.com.evil.com` 以及包含用户名/密码的伪装 authority（如 `xiaomi.com@evil.com`）。
 pub(crate) fn is_xiaomi_host(url: &Url) -> bool {
-    if url.scheme() != "https" && url.scheme() != "http" {
+    if url.scheme() != "https" {
         return false;
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -94,7 +94,7 @@ async fn get_follow_xiaomi(
         if !is_xiaomi_host(&url) {
             return Err(QrHttpError {
                 timeout: false,
-                message: "小米登录接口跳转到了非小米域名，已拦截".to_string(),
+                message: "小米登录接口跳转到了非 HTTPS 或非小米域名，已拦截".to_string(),
             });
         }
         let resp = client
@@ -131,7 +131,7 @@ async fn get_follow_xiaomi(
             if !is_xiaomi_host(&next) {
                 return Err(QrHttpError {
                     timeout: false,
-                    message: "小米登录接口跳转到非小米域名，已拦截".to_string(),
+                    message: "小米登录接口跳转到了非 HTTPS 或非小米域名，已拦截".to_string(),
                 });
             }
             url = next;
@@ -472,12 +472,10 @@ async fn poll_qr_login_with_timeout(
                     };
                 }
             }
-            if let Ok(mut slot) = state.session.lock() {
-                *slot = Some(credentials.clone());
+            // 写入凭据与推进版本号在同一把 session 锁内完成，避免并发续期读到错位状态。
+            if let Err(err) = state.set_session(credentials.clone()) {
+                echo_native_log::warn(format!("写入小米登录会话失败: {err}"));
             }
-            state
-                .credentials_version
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Ok(mut times) = state.login_guard.lock() {
                 times.clear();
             }
@@ -559,21 +557,68 @@ mod tests {
             "https://account.xiaomi.com/pass/serviceLogin",
             "https://sts.mi.com/sts",
             "https://api2.mina.mi.com/sts",
-            "http://account.xiaomi.com/longPolling",
+            "https://xiaomi.com/longPolling",
         ];
         for raw in ok {
             assert!(is_xiaomi_host(&Url::parse(raw).unwrap()), "应允许: {raw}");
         }
         let bad = [
+            // 明文 http 降级一律拒绝。
+            "http://account.xiaomi.com/pass/serviceLogin",
+            "http://account.xiaomi.com/longPolling",
+            "http://sts.mi.com/sts",
             "https://evil.com/redirect",
             "https://evilxiaomi.com/pass/serviceLogin",
             "https://xiaomi.com.evil.com/pass/serviceLogin",
+            "https://evilmi.com/",
             "https://xiaomi.com@evil.com/",
             "https://account.xiaomi.com@evil.com/",
             "https://user:pass@account.xiaomi.com/",
+            "ftp://account.xiaomi.com/longPolling",
+            "javascript:alert(1)",
         ];
         for raw in bad {
             assert!(!is_xiaomi_host(&Url::parse(raw).unwrap()), "应拒绝: {raw}");
+        }
+    }
+
+    #[test]
+    fn http_lp_is_rejected_by_poll_url_validation() {
+        // 长轮询地址 lp 为明文 http 时必须返回 None，防止 Cookie 经明文通道泄漏。
+        let resp = json!({
+            "code": 0,
+            "qr": "https://account.xiaomi.com/qr/image?t=1",
+            "lp": "http://account.xiaomi.com/longPolling/loginUrl?t=1"
+        });
+        let err = parse_qr_start_response(&resp).unwrap_err();
+        assert!(err.contains("lp"), "应提示长轮询地址非法，实际: {err}");
+    }
+
+    #[test]
+    fn valid_poll_url_requires_https_xiaomi_host() {
+        // 合法：https 小米白名单域名。
+        for raw in [
+            "https://account.xiaomi.com/longPolling/loginUrl?t=1",
+            "https://sts.mi.com/longPolling",
+            "https://api2.mina.mi.com/longPolling",
+        ] {
+            assert!(valid_poll_url(raw).is_some(), "应允许: {raw}");
+        }
+        // 非法：http 降级、伪装子域、@ 伪装 authority、非 https 协议与不可解析地址。
+        for raw in [
+            "http://account.xiaomi.com/longPolling/loginUrl?t=1",
+            "http://api2.mina.mi.com/longPolling",
+            "https://evilxiaomi.com/longPolling",
+            "https://xiaomi.com.evil.com/longPolling",
+            "https://evilmi.com/longPolling",
+            "https://xiaomi.com@evil.com/longPolling",
+            "https://account.xiaomi.com@evil.com/longPolling",
+            "https://user:pass@account.xiaomi.com/longPolling",
+            "ftp://account.xiaomi.com/longPolling",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            assert!(valid_poll_url(raw).is_none(), "应拒绝: {raw}");
         }
     }
 }
