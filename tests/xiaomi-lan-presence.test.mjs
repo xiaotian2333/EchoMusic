@@ -27,6 +27,9 @@ const originalCreateSocket = dgram.createSocket;
 
 function createFakeUdpSocket(behavior = {}) {
   const socket = new EventEmitter();
+  // 模拟真实 UDP 套接字在打开期间持有事件循环句柄（close 时释放）：
+  // 生产代码将探测超时 timer unref，若假套接字不托底，事件循环可能在超时前提前排空。
+  const keepAlive = setInterval(() => {}, 60_000);
   socket.bindCalls = [];
   socket.multicastCalls = [];
   socket.sendCalls = [];
@@ -73,6 +76,7 @@ function createFakeUdpSocket(behavior = {}) {
   };
   socket.close = () => {
     socket.closeCount += 1;
+    clearInterval(keepAlive);
   };
   return socket;
 }
