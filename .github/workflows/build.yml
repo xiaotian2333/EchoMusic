@@ -144,6 +144,7 @@ jobs:
             native/echo-media-controls
             native/echo-platform-adaptor
             native/echo-audio-player
+            native/echo-audio-player/vendor/ffmpeg-audio
             native/echo-sqlite-store
             native/echo-opencc
             native/echo-upnp

@@ -1,7 +1,7 @@
 name: Lint, Typecheck & Tests
 
-# PR 与主分支推送时执行代码检查与单元测试；
-# 打包发布仍由 build.yml 在 tag 推送时负责，此处不要引入打包步骤。
+# PR 与主分支推送时只执行 JS/TS 代码检查与单元测试；
+# Rust 单独编译与测试由 build-native.yml 手动触发执行；打包发布仍由 build.yml 在 tag 推送时负责。
 on:
   pull_request:
   push:
@@ -57,63 +57,3 @@ jobs:
 
       - name: Test
         run: pnpm test
-
-      # echo-sqlite-store 的 Rust 单测此前从未在 CI 里执行。runner 预装 Rust 稳定工具链，
-      # 这里只测这一个 crate，不引入打包步骤（打包仍由 build.yml 负责）。
-      # 用例共用全局数据库连接，必须串行执行。
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            native/echo-sqlite-store
-            native/echo-xiaomi-cast
-            native/echo-ech
-
-      - name: Test echo-sqlite-store (Rust)
-        working-directory: native/echo-sqlite-store
-        run: cargo test --lib -- --test-threads=1
-
-      - name: Test echo-xiaomi-cast (Rust)
-        working-directory: native/echo-xiaomi-cast
-        run: cargo test --lib
-
-      - name: Test echo-ech (Rust)
-        working-directory: native/echo-ech
-        run: cargo test --lib
-
-  # Linux 主任务已覆盖三套 Rust 单测；这里补充 macOS/Windows 轻量矩阵，
-  # 验证平台专属分支（sysctl ARP、WinSock 邻居表、平台证书校验器）可正确编译与通过。
-  # 不初始化子模块也不安装前端依赖，避免拖慢主检查。
-  rust-tests:
-    name: Rust Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - macos-latest
-          - windows-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            native/echo-xiaomi-cast
-            native/echo-ech
-
-      # 各 crate 自带 Cargo.lock，--locked 防止 CI 静默改写依赖版本。
-      - name: Test echo-xiaomi-cast (Rust)
-        working-directory: native/echo-xiaomi-cast
-        run: cargo test --locked --lib
-
-      - name: Test echo-ech (Rust)
-        working-directory: native/echo-ech
-        run: cargo test --locked --lib
