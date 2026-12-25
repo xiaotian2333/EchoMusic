@@ -632,3 +632,45 @@ test('setFavorite 在无提供方、写入失败与超时时返回 false', async
   assert.equal(await registry.setFavorite(target, true), false);
   assert.ok(registry.stateForSong(target).error.includes('超时'));
 });
+
+test('stampPluginSongs 将插件显式 songId（MixSongID）规范为 song_id 且不污染宿主 mixSongId', () => {
+  const [stamped] = stampPluginSongs('p', [
+    song({
+      id: 'custom-row',
+      songId: '00123',
+      mixSongId: 0,
+      hash: 'a'.repeat(32),
+    }),
+  ]);
+  assert.equal(stamped.song_id, '123');
+  assert.equal(stamped.id, 'custom-row', '未声明 sourceId 时不改写 id');
+
+  const [big] = stampPluginSongs('p', [song({ songId: '9007199254740993', mixSongId: '0' })]);
+  assert.equal(big.song_id, '9007199254740993', '超出 2^53 的十进制字符串精确保留');
+
+  // mixSongId 已有效时，mapper 写入 songId 的 AudioID 不会被误当成 MixSongID 覆盖版本号。
+  const [mapperSong] = stampPluginSongs('p', [song({ id: '456', mixSongId: 456, songId: 999888 })]);
+  assert.equal(mapperSong.song_id, undefined);
+
+  // 显式 song_id 优先保留（含 '0'），交给 songVersionId 决定回退。
+  const [explicit] = stampPluginSongs('p', [song({ song_id: '555', songId: '123', mixSongId: 0 })]);
+  assert.equal(explicit.song_id, '555');
+  const [zeroExplicit] = stampPluginSongs('p', [
+    song({ song_id: '0', songId: '123', mixSongId: 0 }),
+  ]);
+  assert.equal(zeroExplicit.song_id, '0');
+
+  // 插件私有 sourceId 入队时保留 song_id 转换，但 pluginSource 非空使 completionId 仍排除云端写。
+  const [customSource] = stampPluginSongs('p', [
+    song({ id: 'local-1', sourceId: 'radio/1', pluginSource: '', songId: '321', mixSongId: 0 }),
+  ]);
+  assert.equal(customSource.id, 'p:radio/1');
+  assert.equal(customSource.pluginSource, 'p/radio/1');
+  assert.equal(customSource.song_id, '321');
+
+  // 私有 data/plugin_data 内的 song_id 不作为曲库 MixSongID。
+  const [decoy] = stampPluginSongs('p', [
+    song({ id: 'kugou:abc', mixSongId: 0, plugin_data: { song_id: '999' } } as Partial<Song>),
+  ]);
+  assert.equal(decoy.song_id, undefined);
+});

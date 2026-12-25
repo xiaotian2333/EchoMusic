@@ -77,7 +77,10 @@ const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
 const userStore = useUserStore();
 const id = route.params.id as string;
-const type = route.query.type as 'music' | 'playlist' | 'album';
+// song-comments 为独立评论路由（对齐 Next song-comments）：query.type 省略时默认按单曲处理。
+const isCommentsRoute = route.name === 'song-comments';
+const type = (route.query.type || (isCommentsRoute ? 'music' : '')) as
+  'music' | 'playlist' | 'album';
 
 const detailSong = ref<Song | null>(null);
 const showPlaylistDialog = ref(false);
@@ -130,7 +133,9 @@ const headerTypeLabel = computed(() => {
   }
 });
 
-const headerTitle = computed(() => resourceTitle.value || title.value);
+const headerTitle = computed(
+  () => resourceTitle.value || (isCommentsRoute ? '歌曲评论' : title.value),
+);
 const hasSongContent = computed(() => Boolean(songTitle.value.trim()));
 
 const commentTabValues = ['all', 'classify', 'hotword'] as const;
@@ -142,7 +147,10 @@ const {
   isActive,
 } = useRouteTabs(
   {
-    tab: ['detail', 'data', 'interaction', 'comment'],
+    // useRouteTabs 以首项为默认值：song-comments 默认落在评论页签，显式 tab/mainTab 参数仍可覆盖。
+    tab: isCommentsRoute
+      ? (['comment', 'detail', 'data', 'interaction'] as const)
+      : (['detail', 'data', 'interaction', 'comment'] as const),
     commentTab: commentTabValues,
   },
   { tab: 'mainTab' },
@@ -1545,18 +1553,18 @@ watch(total, (value) => {
   >
     <div class="comment-page bg-bg-main min-h-full">
       <DetailPageSkeleton
-        v-if="isMusicType && detailLoading && !hasSongContent"
+        v-if="isMusicType && detailLoading && !hasSongContent && !isCommentsRoute"
         typeLabel="SONG"
         :expandedHeight="196"
         :showList="false"
       />
       <DetailPageError
-        v-else-if="isMusicType && !hasSongContent"
+        v-else-if="isMusicType && !hasSongContent && !isCommentsRoute"
         resource-name="歌曲"
         @retry="fetchDetailData"
       />
       <SliverHeader
-        v-if="!isMusicType || hasSongContent"
+        v-if="isCommentsRoute || !isMusicType || hasSongContent"
         ref="sliverHeaderRef"
         :typeLabel="headerTypeLabel"
         :title="headerTitle"
@@ -1648,7 +1656,7 @@ watch(total, (value) => {
       </SliverHeader>
 
       <div
-        v-if="!isMusicType || hasSongContent"
+        v-if="isCommentsRoute || !isMusicType || hasSongContent"
         class="comment-content-wrap comment-content-wrap--music"
       >
         <template v-if="isMusicType">

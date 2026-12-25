@@ -1,6 +1,8 @@
 export type StorageSong = {
   id: string;
   songId?: string | number;
+  /** 显式 MixSongID 版本号（十进制字符串或正整数），仅作曲库版本身份，不存放 AudioID */
+  song_id?: string | number;
   title: string;
   name?: string;
   artist: string;

@@ -139,21 +139,48 @@ export interface PluginFavoriteExtensions {
   reset: () => void;
 }
 
+/** 把插件声明的正整数（字符串或整数 number）规范为无前导零十进制串；非正整数返回 '' */
+const positiveDecimalText = (value: unknown): string => {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && Number.isInteger(value) && value > 0 ? String(value) : '';
+  }
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!/^\d+$/.test(text)) return '';
+  return text.replace(/^0+/, '');
+};
+
+/**
+ * 插件顶层 `songId` 按 Next 契约表示 MixSongID（曲目版本号），入队时显式落到内部 `song_id`
+ * 供最近播放按版本合并与云端删除使用：
+ * - 已显式传入 `song_id`（含 '0'）时保留，交由 songVersionId 按 '0' 回退规则处理；
+ * - `mixSongId` 已是有效 MixSongID 时不另写 `song_id`，避免把宿主 mapper 写入 `songId` 的
+ *   audio_id 误当成 MixSongID；
+ * - 不把插件私有 `id`、`sourceId` 或 `plugin_data` 内的编号塞进 `song_id`。
+ */
+const songVersionPatch = (song: Song): Pick<Song, 'song_id'> | Record<string, never> => {
+  if (song.song_id !== undefined && song.song_id !== null) return { song_id: song.song_id };
+  if (positiveDecimalText(song.mixSongId)) return {};
+  const explicit = positiveDecimalText(song.songId);
+  return explicit ? { song_id: explicit } : {};
+};
+
 const stampSingle = (pluginId: string, song: Song): Song => {
+  const version = songVersionPatch(song);
   const existing = typeof song.pluginSource === 'string' ? song.pluginSource.trim() : '';
   // 已盖章来源一律保留：插件 A 转发/重入队插件 B 的曲目时不得改写 B 的
   // 命名空间，否则收藏会路由到错误的 provider。
-  if (existing) return { ...song };
+  if (existing) return { ...song, ...version };
   const prefix = `${pluginId}/`;
   const declared = typeof song.sourceId === 'string' ? song.sourceId.trim() : '';
   // 未声明 sourceId 的入队曲目按宿主曲库歌曲处理：不盖章、不改写 id，
   // 队列/收藏身份与宿主原曲一致（避免同一首歌出现两个身份）。
-  if (!declared) return { ...song };
+  if (!declared) return { ...song, ...version };
   // 已带本插件前缀时保持原样；其它插件前缀会被当前插件前缀包住，防止冒充。
   const pluginSource = declared.startsWith(prefix) ? declared : prefix + declared;
   // id 是插件内局部值，入队时改写为宿主全局唯一 id，播放/当前曲目/优先队列/
   // 移除等按 id 的链路因此天然区分命名空间；插件侧原始身份保留在 sourceId。
-  return { ...song, id: `${pluginId}:${declared}`, pluginSource };
+  return { ...song, ...version, id: `${pluginId}:${declared}`, pluginSource };
 };
 
 /** 插件入队曲目时由宿主盖章来源命名空间；已盖章的来源保持不变。 */

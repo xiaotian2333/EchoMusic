@@ -619,7 +619,9 @@ test('无效身份、加载中与错误状态分别展示对应提示', async (t
 
 test('单曲详情页注册互动标签页并在激活时按歌曲与歌手身份加载', () => {
   const source = read('src/renderer/views/details/SongDetail.vue');
-  assert.match(source, /tab: \['detail', 'data', 'interaction', 'comment'\]/);
+  // song-comments 路由默认首项为 comment，普通 song-detail 默认首项为 detail，两种顺序均包含这四个标签页。
+  assert.match(source, /\['detail', 'data', 'interaction', 'comment'\]/);
+  assert.match(source, /\['comment', 'detail', 'data', 'interaction'\]/);
   assert.match(source, /<TabsTrigger value="interaction"[^>]*>互动<\/TabsTrigger>/);
   assert.match(
     source,

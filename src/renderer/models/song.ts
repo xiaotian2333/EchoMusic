@@ -52,6 +52,12 @@ export interface SongRecommendation {
 export interface Song {
   id: string;
   songId?: string | number;
+  /**
+   * 显式酷狗曲库版本号（MixSongID）的十进制表示，推荐十进制字符串以精确保留超出 2^53 的值。
+   * 对齐 Next 内部 `song_id` 字段：优先于 `mixSongId`/`id` 参与最近播放分组与本地版本行标识；
+   * 与部分上游 mapper 写入 audio_id 的 `songId` 不同，本字段只表达 MixSongID。
+   */
+  song_id?: string | number;
   title: string;
   name?: string;
   artist: string;

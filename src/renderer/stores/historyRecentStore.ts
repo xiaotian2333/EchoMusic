@@ -1,32 +1,28 @@
 import { computed, ref, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { removeYouthPlayHistory } from '@/api/user';
-import type { Song } from '@/models/song';
 import { useHistoryStore } from '@/stores/historyStore';
 import { useHistoryOnlineStore } from '@/stores/historyOnlineStore';
 import { useUserStore } from '@/stores/user';
 import {
   assertYouthHistoryUploadAccepted,
   extractCloudErrorMessage,
-  resolveCloudSongId,
+  mergeRecentHistory,
 } from '@/utils/cloudHistory';
-import { captureUserSession, userSessionSources } from '@/utils/userSession';
+import { captureUserSession, resolveAccountId, userSessionSources } from '@/utils/userSession';
 import { resolveSongId } from '../../shared/historyStats';
 
 interface RemovalTarget {
   /** 合并列表里的曲目身份（resolveSongId 口径） */
   id: string;
+  /** 所属合并分组键（对齐 Next row->group）：同一分组的本地多行与云端记录一次删净 */
+  group: string;
   /** 可提交云端删除的曲库 id（mxid），非曲库曲目为 0 */
   songId: number;
   /** 本机历史中属于该曲目的 historyKey（删除期间新播放产生的新 key 不受影响） */
   localKeys: string[];
   /** 云端删除已确认（本机失败重试时不再重放云端删除） */
   cloudDone: boolean;
-}
-
-interface RemovalSource {
-  localKeys: string[];
-  song: Song | null;
 }
 
 const BATCH_SIZE = 100;
@@ -53,6 +49,7 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
   let cloudWasActive = false;
   let commandEpoch = 0;
   let commandSession: (() => boolean) | null = null;
+  let targetBuildSeq = 0;
 
   const userStore = useUserStore();
   const sessionSources = userSessionSources(userStore);
@@ -60,6 +57,7 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
 
   const resetDeletion = () => {
     commandEpoch += 1;
+    targetBuildSeq += 1;
     pending = [];
     batch = [];
     processedCount = 0;
@@ -73,41 +71,89 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
 
   watch(sessionKey, resetDeletion, { flush: 'sync' });
 
-  const buildTargets = (ids: string[]): RemovalTarget[] => {
-    const wanted = new Set(ids.filter((id) => Boolean(id)));
-    if (!wanted.size) return [];
+  /**
+   * 基于合并分组（与 History 页 mergeRecentHistory 同一函数与分组口径）构建删除目标：
+   * 选中一组即带走该组全部本地 historyKey（含同版本历史 view id / 旧 song_key 残留行）与同一个云端 mxid，
+   * 并按 group 去重，避免只删内存代表行后重启 hydrate 又冒出 SQLite 残留行。
+   *
+   * 本地行同时合并存储层全量记录与内存 entries：recordPlay 的内存置顶去重可能把同版本旧行顶出
+   * `entries.value`，但旧 song_key 行仍在 SQLite 里；按 historyKey 取并集保证两边都不漏删。
+   */
+  const buildTargets = async (ids: string[]): Promise<RemovalTarget[]> => {
+    const requested = ids.filter((id) => Boolean(id));
+    if (!requested.length) return [];
     const historyStore = useHistoryStore();
     const onlineStore = useHistoryOnlineStore();
-    const sources = new Map<string, RemovalSource>();
-    for (const entry of historyStore.entries) {
-      const id = resolveSongId(entry.song);
-      if (!wanted.has(id)) continue;
-      const source = sources.get(id) ?? { localKeys: [], song: entry.song };
-      source.localKeys.push(entry.historyKey);
-      sources.set(id, source);
+    const localByKey = new Map<
+      string,
+      {
+        song: (typeof historyStore.entries)[number]['song'];
+        lastPlayedAt: number;
+        historyKey: string;
+      }
+    >();
+    const rememberLocal = (entry: { song: unknown; lastPlayedAt: number; historyKey: string }) => {
+      if (!entry?.song || !entry.historyKey) return;
+      const key = entry.historyKey;
+      const prev = localByKey.get(key);
+      if (!prev || entry.lastPlayedAt >= prev.lastPlayedAt) {
+        localByKey.set(key, {
+          song: entry.song as (typeof historyStore.entries)[number]['song'],
+          lastPlayedAt: Number(entry.lastPlayedAt) || 0,
+          historyKey: key,
+        });
+      }
+    };
+    for (const entry of historyStore.entries) rememberLocal(entry);
+
+    const storage =
+      typeof window !== 'undefined'
+        ? (window.electron?.storage as
+            { getHistoryEntries?: (payload: unknown) => Promise<unknown> } | undefined)
+        : undefined;
+    if (storage?.getHistoryEntries) {
+      try {
+        const saved = await storage.getHistoryEntries({
+          accountId: resolveAccountId(useUserStore()),
+          offset: 0,
+          limit: Number(historyStore.maxEntries) || 1000,
+        });
+        if (Array.isArray(saved)) {
+          for (const item of saved) {
+            rememberLocal(item as { song: unknown; lastPlayedAt: number; historyKey: string });
+          }
+        }
+      } catch {
+        // 存储读取失败时回退内存已加载条目，不阻塞本地删除。
+      }
     }
-    for (const record of onlineStore.cloud.records) {
-      if (!wanted.has(record.id)) continue;
-      const source = sources.get(record.id) ?? { localKeys: [], song: null };
-      if (!source.song) source.song = record.song;
-      sources.set(record.id, source);
-    }
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    for (const id of ids) {
-      if (!wanted.has(id) || seen.has(id) || !sources.has(id)) continue;
-      seen.add(id);
-      ordered.push(id);
-    }
-    return ordered.map((id) => {
-      const source = sources.get(id) as RemovalSource;
-      return {
-        id,
-        songId: resolveCloudSongId(source.song),
-        localKeys: [...new Set(source.localKeys)],
+
+    const merged = mergeRecentHistory(
+      localByKey.size ? [...localByKey.values()] : [],
+      onlineStore.cloud.records,
+    );
+    const selectedGroups = new Set<string>();
+    const targets: RemovalTarget[] = [];
+    for (const id of requested) {
+      const entry = merged.find(
+        (item) =>
+          !selectedGroups.has(item.group) &&
+          (item.group === id ||
+            item.id === id ||
+            resolveSongId(item.song) === id ||
+            (item.songId > 0 && String(item.songId) === id)),
+      );
+      if (!entry) continue;
+      selectedGroups.add(entry.group);
+      targets.push({
+        id: entry.id,
+        group: entry.group,
+        songId: entry.songId,
+        localKeys: [...new Set(entry.localKeys)],
         cloudDone: false,
-      };
-    });
+      });
+    }
+    return targets;
   };
 
   const fail = (message: string) => {
@@ -196,18 +242,21 @@ export const useHistoryRecentStore = defineStore('historyRecent', () => {
   /** 从合并的播放历史中移除指定曲目（同时同步当前账号的云端记录） */
   const removeMany = async (ids: string[]) => {
     if (deleting.value) return;
-    const selected = buildTargets(ids);
+    const session = captureUserSession(useUserStore());
+    const buildSeq = ++targetBuildSeq;
+    const selected = await buildTargets(ids);
+    if (buildSeq !== targetBuildSeq || !session()) return;
     if (!selected.length) return;
     const onlineStore = useHistoryOnlineStore();
     const hasPendingRetry = pending.length > 0;
     if (hasPendingRetry) {
-      // 上次失败仍有待重试批次：合并新选择，不能静默覆盖旧 pending
-      const existing = new Map(pending.map((record) => [record.id, record]));
+      // 上次失败仍有待重试批次：按同一分组键合并新选择，不能静默覆盖旧 pending
+      const existing = new Map(pending.map((record) => [record.group, record]));
       for (const target of selected) {
-        const found = existing.get(target.id);
+        const found = existing.get(target.group);
         if (!found) {
           pending.push(target);
-          existing.set(target.id, target);
+          existing.set(target.group, target);
           continue;
         }
         found.localKeys = [...new Set([...found.localKeys, ...target.localKeys])];

@@ -200,6 +200,13 @@ const routes: RouteRecordRaw[] = [
         meta: { tabQueryKeys: ['tab', 'mainTab', 'commentTab'], title: '歌曲详情' },
       },
       {
+        // 歌曲评论页路由（对齐 Next /main/comments/:id）：复用歌曲详情页并默认落在评论标签页。
+        path: 'comments/:id',
+        name: 'song-comments',
+        component: () => import('@/views/details/SongDetail.vue'),
+        meta: { tabQueryKeys: ['tab', 'mainTab', 'commentTab'], title: '歌曲评论' },
+      },
+      {
         path: 'mv/:id',
         name: 'mv-detail',
         component: () => import('@/views/details/MvDetail.vue'),

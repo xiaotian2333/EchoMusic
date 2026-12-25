@@ -636,11 +636,59 @@ fn parse_json_fallback(value: &str, fallback: Value) -> Value {
     serde_json::from_str(value).unwrap_or(fallback)
 }
 
+/// 将正十进制整数字符串规范为无前导零表示；非纯数字或全零返回 None。
+/// 不经过数值类型转换，保证超出 2^53 甚至 u64 打印范围的版本号字符串不丢精度。
+fn positive_decimal_text(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stripped = trimmed.trim_start_matches('0');
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// 曲库 MixSongID 版本标识（对齐 TS songVersionId）：song_id → metadata.cloud_source.song_id → 非零 mixSongId。
+/// 未携带有效 MixSongID 时返回 None，交由 hash/fileId/id 兜底。
+fn song_version_key_id(map: &Map<String, Value>) -> Option<String> {
+    if let Some(explicit) =
+        optional_string_prop(map, "song_id").and_then(|value| positive_decimal_text(&value))
+    {
+        return Some(explicit);
+    }
+    let cloud_id = map
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get("cloud_source"))
+        .and_then(Value::as_object)
+        .and_then(|cloud| cloud.get("song_id"))
+        .and_then(json_string)
+        .and_then(|value| positive_decimal_text(&value));
+    if cloud_id.is_some() {
+        return cloud_id;
+    }
+    optional_string_prop(map, "mixSongId").and_then(|value| {
+        if value == "0" {
+            None
+        } else {
+            Some(positive_decimal_text(&value).unwrap_or(value))
+        }
+    })
+}
+
 fn normalize_song_key(song: &Value) -> String {
     let map = song.as_object().cloned().unwrap_or_default();
-    let mix_song_id = optional_string_prop(&map, "mixSongId").unwrap_or_default();
-    if !mix_song_id.is_empty() && mix_song_id != "0" {
-        return format!("mx:{mix_song_id}");
+    // 本地文件优先按路径区分（对齐 Next stableKey），不与同 hash 曲目合并成一行。
+    let local_path = optional_string_prop(&map, "local_path")
+        .or_else(|| optional_string_prop(&map, "localPath"));
+    if let Some(path) = local_path {
+        return format!("path:{path}");
+    }
+    if let Some(version_id) = song_version_key_id(&map) {
+        return format!("mx:{version_id}");
     }
 
     let hash = optional_string_prop(&map, "hash").unwrap_or_default();
@@ -673,7 +721,10 @@ fn song_duration(song: &Value) -> i64 {
 
 fn history_key_for_song(song: &Value, played_at: i64) -> String {
     let map = song.as_object().cloned().unwrap_or_default();
-    let mxid = optional_string_prop(&map, "mixSongId")
+    let explicit_version =
+        optional_string_prop(&map, "song_id").and_then(|value| positive_decimal_text(&value));
+    let mxid = explicit_version
+        .or_else(|| optional_string_prop(&map, "mixSongId"))
         .or_else(|| optional_string_prop(&map, "fileId"))
         .or_else(|| optional_string_prop(&map, "id"))
         .unwrap_or_else(|| "0".to_string());
@@ -2757,6 +2808,105 @@ mod tests {
             .as_object()
             .expect("usage object")
             .is_empty());
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_keeps_distinct_catalog_versions_with_same_hash() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-version-split");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        let hash = "ABCDEF0123456789ABCDEF0123456789";
+        let song_a = json!({
+            "id": format!("kugou:{hash}"),
+            "mixSongId": 0,
+            "song_id": "123",
+            "title": "版本A",
+            "hash": hash,
+            "plugin_data": { "song_id": "999" },
+        });
+        let song_b = json!({
+            "id": format!("other:{hash}"),
+            "mixSongId": "0",
+            "song_id": "456",
+            "title": "版本B",
+            "hash": hash,
+        });
+        for (song, played_at, listened) in [(song_a, 1_000, 1_000), (song_b, 2_000, 2_000)] {
+            let record = json!({
+                "accountId": "42", "song": song, "playedAt": played_at, "maxEntries": 1000,
+            })
+            .to_string();
+            history_record_play(record).expect("record versioned play");
+            let listen = json!({
+                "accountId": "42", "song": song, "listenedMs": listened,
+            })
+            .to_string();
+            history_add_listen_time(listen).expect("accumulate listen time");
+        }
+
+        let entries = history_entries_for("42");
+        let list = entries.as_array().expect("entries array");
+        assert_eq!(list.len(), 2, "不同 MixSongID 版本不得因同 hash 合并为一行");
+        let mut by_version = std::collections::HashMap::new();
+        for entry in list {
+            let version = entry["song"]["song_id"]
+                .as_str()
+                .expect("song_id string preserved")
+                .to_string();
+            by_version.insert(version, entry["listenedMs"].as_i64().unwrap_or(0));
+        }
+        assert_eq!(by_version.get("123"), Some(&1_000));
+        assert_eq!(by_version.get("456"), Some(&2_000));
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_converges_same_version_across_view_ids_and_keeps_uint64_exact() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-version-converge");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        let big_version = "9007199254740993";
+        for (id, played_at) in [
+            ("cloud:abc".to_string(), 1_000),
+            ("kugou:abc".to_string(), 2_000),
+        ] {
+            let song = json!({
+                "id": id,
+                "mixSongId": 0,
+                "song_id": big_version,
+                "title": "大版本号",
+                "hash": "abcabcabcabcabcabcabcabcabcabcab",
+            });
+            let record = json!({
+                "accountId": "42", "song": song, "playedAt": played_at, "maxEntries": 1000,
+            })
+            .to_string();
+            history_record_play(record).expect("record same version");
+        }
+
+        let entries = history_entries_for("42");
+        let list = entries.as_array().expect("entries array");
+        assert_eq!(list.len(), 1, "同一版本不同 view id 应收敛到同一曲库版本行");
+        assert_eq!(list[0]["playCount"].as_i64(), Some(2));
+        assert_eq!(list[0]["lastPlayedAt"].as_i64(), Some(2_000));
+        assert_eq!(
+            list[0]["song"]["historyKey"].as_str(),
+            Some("9007199254740993:2000"),
+        );
+        assert_eq!(
+            list[0]["song"]["song_id"].as_str(),
+            Some(big_version),
+            "超过 2^53 的版本号字符串必须原样往返",
+        );
 
         close();
         fs::remove_dir_all(root).expect("cleanup test directory");
