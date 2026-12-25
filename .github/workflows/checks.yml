@@ -67,6 +67,7 @@ jobs:
           workspaces: |
             native/echo-sqlite-store
             native/echo-xiaomi-cast
+            native/echo-ech
 
       - name: Test echo-sqlite-store (Rust)
         working-directory: native/echo-sqlite-store
@@ -74,4 +75,8 @@ jobs:
 
       - name: Test echo-xiaomi-cast (Rust)
         working-directory: native/echo-xiaomi-cast
+        run: cargo test --lib
+
+      - name: Test echo-ech (Rust)
+        working-directory: native/echo-ech
         run: cargo test --lib

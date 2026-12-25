@@ -116,7 +116,7 @@ const applyDohPolicy = async (settings: NetworkSettings) => {
     secureDnsServers: dohUrls,
   });
   appliedDohPolicyKey = policyKey;
-  setDohResolverConfig(dohUrls);
+  setDohResolverConfig(dohUrls, settings.dohProvider);
   // 切换 DNS 出口后清空各 session 的解析缓存，避免旧结果继续生效
   await Promise.allSettled(
     [...registeredSessions].map((networkSession) => networkSession.clearHostResolverCache()),

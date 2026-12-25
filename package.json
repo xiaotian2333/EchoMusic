@@ -215,6 +215,10 @@
       {
         "from": "native/echo-xiaomi-cast/echo-xiaomi-cast.node",
         "to": "native/echo-xiaomi-cast.node"
+      },
+      {
+        "from": "native/echo-ech/echo-ech.node",
+        "to": "native/echo-ech.node"
       }
     ],
     "mac": {

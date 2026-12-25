@@ -258,7 +258,9 @@ const transportCode = transformSync(
 ).code;
 function transport() {
   const requests = [];
+  const warnings = [];
   let disk;
+  let transportError = null;
   let eventReply = () => Response.json({ ok: true, stats: stats(8) });
   const deps = {
     createMarketplaceStatsCache,
@@ -268,21 +270,30 @@ function transport() {
         disk = structuredClone(value);
       },
     }),
-    log: { warn() {} },
+    log: {
+      warn: (_message, detail) => {
+        warnings.push(
+          typeof detail?.error === 'string' ? detail.error : detail?.error?.message || '',
+        );
+      },
+      info() {},
+    },
     normalizeMarketplaceStatsApiUrl: () => endpoint,
     normalizePluginId: (id) => id,
     getMarketplaceStatsApiUrlCandidates: (path) => [`${endpoint}${path}`],
     getHttpFailureMessage: async () => 'request failed',
     PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS: 30_000,
-    networkFetch: async (url, options) => {
+    EchPolicy: {
+      OnConnectionFailureReadOnly: 'on-connection-failure-readonly',
+      OnConnectionFailure: 'on-connection-failure',
+    },
+    requestWithEch: async (url, options) => {
       requests.push({ url, options });
+      if (transportError) throw transportError;
+      if (url.endsWith('/v1/plugins/events')) return eventReply();
       return Response.json({
         plugins: JSON.parse(options.body).plugins.map((p) => ({ ...p, stats: stats() })),
       });
-    },
-    fetchWithTimeout: async (url, options) => {
-      requests.push({ url, options });
-      return eventReply();
     },
   };
   const api = new Function(
@@ -292,8 +303,12 @@ function transport() {
   return {
     ...api,
     requests,
+    warnings,
     reply: (fn) => {
       eventReply = fn;
+    },
+    fail: (error) => {
+      transportError = error;
     },
   };
 }
@@ -310,9 +325,11 @@ test('main process sends identities only and event result is reused without anot
   assert.equal((await t.read([plugin], true)).size, 0);
   await t.read([plugin]);
   assert.deepEqual(JSON.parse(t.requests[0].options.body), { plugins: [a] });
-  assert.ok(t.requests[0].options.signal instanceof AbortSignal);
+  assert.equal(t.requests[0].options.policy, 'on-connection-failure-readonly');
+  assert.equal(t.requests[0].options.timeoutMs, 10_000);
   await t.report(plugin, 'install');
   assert.equal(JSON.parse(t.requests[1].options.body).plugin.checksum, 'abc');
+  assert.equal(t.requests[1].options.policy, 'on-connection-failure');
   assert.equal((await t.read([plugin], true)).get(key(a)).installCount, 8);
   assert.equal((await t.read([plugin])).get(key(a)).installCount, 8);
   assert.equal(t.requests.length, 2);
@@ -345,4 +362,19 @@ test('malformed event statistics cannot reset cached counts', async () => {
     assert.equal((await t.read([plugin], true)).get(key(a)).installCount, 7);
   }
   assert.equal(t.requests.length, 4);
+});
+
+test('ECH lookup failures surface a dedicated guidance error without extra retries', async () => {
+  const t = transport();
+  t.fail(Object.assign(new Error('DoH timeout'), { lookupFailed: true }));
+  await t.read([a]);
+  assert.equal(t.requests.length, 1);
+  assert.ok(
+    t.warnings.some((message) => message.includes('无法获取插件统计服务的 ECH 配置')),
+    `unexpected warnings: ${JSON.stringify(t.warnings)}`,
+  );
+
+  await t.report({ id: a.pluginId, sourceId: a.sourceId }, 'install');
+  assert.equal(t.requests.length, 2);
+  assert.ok(t.warnings.some((message) => message.includes('无法获取插件统计服务的 ECH 配置')));
 });
