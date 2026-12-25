@@ -1165,7 +1165,8 @@ const postMarketplaceStatistics = async (
   const startedAt = Date.now();
   const writeSummary = (status: number, diagnostics?: EchDiagnostics) => {
     if (!diagnostics) return;
-    const httpsOk = diagnostics.plainStatus === 200 && !diagnostics.plainError;
+    // 非 200 的 2xx/4xx/5xx 同样是已完成传输的有效 HTTP 响应，不应误记为网络层失败。
+    const httpsOk = diagnostics.plainStatus > 0 && !diagnostics.plainError;
     const echPath = !diagnostics.lookup
       ? 'not_used'
       : diagnostics.lookupFailed

@@ -95,57 +95,126 @@ function defaultLocalIpv4Nets(): LocalIpv4Net[] {
   return nets;
 }
 
+const SSDP_MULTICAST_ADDRESS = '239.255.255.250';
+const SSDP_MULTICAST_PORT = 1900;
+const SSDP_SEARCH_TARGETS = ['upnp:rootdevice', 'ssdp:all'];
+
+function buildSsdpSearchPacket(searchTarget: string): Buffer {
+  return Buffer.from(
+    [
+      'M-SEARCH * HTTP/1.1',
+      `HOST: ${SSDP_MULTICAST_ADDRESS}:${SSDP_MULTICAST_PORT}`,
+      'MAN: "ssdp:discover"',
+      'MX: 1',
+      `ST: ${searchTarget}`,
+      '',
+      '',
+    ].join('\r\n'),
+    'utf8',
+  );
+}
+
 /** 发送一轮局域网 M-SEARCH，收集响应源 IPv4 列表（默认 800ms）。 */
 export function sendLanSsdpProbe(timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<string[]> {
   return new Promise((resolve) => {
-    let socket: dgram.Socket | null = null;
+    let finished = false;
+    const sockets = new Set<dgram.Socket>();
     const sources = new Set<string>();
-    const finish = () => {
-      const out = [...sources];
+    const closeSocket = (socket: dgram.Socket | null) => {
+      if (!socket) return;
+      sockets.delete(socket);
       try {
-        socket?.close();
+        socket.close();
       } catch {
         // 已关闭时忽略。
       }
-      socket = null;
-      resolve(out);
+    };
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      for (const socket of [...sockets]) closeSocket(socket);
+      resolve([...sources]);
     };
     const timer = setTimeout(finish, Math.max(100, timeoutMs));
     timer.unref?.();
 
-    try {
-      socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-      socket.on('message', (_msg, rinfo) => {
-        if (rinfo.address && isPrivateIpv4(rinfo.address)) sources.add(rinfo.address);
-      });
-      socket.on('error', () => {
-        clearTimeout(timer);
-        finish();
-      });
-      socket.bind(0, () => {
-        const makePacket = (st: string) =>
-          Buffer.from(
-            [
-              'M-SEARCH * HTTP/1.1',
-              'HOST: 239.255.255.250:1900',
-              'MAN: "ssdp:discover"',
-              'MX: 1',
-              `ST: ${st}`,
-              '',
-              '',
-            ].join('\r\n'),
-            'utf8',
-          );
-        for (const st of ['upnp:rootdevice', 'ssdp:all']) {
-          const packet = makePacket(st);
-          // 发送失败不立刻结束：仍等其他已发组播的响应回来。
-          socket?.send(packet, 1900, '239.255.255.250', () => undefined);
+    const probeOn = (address?: string) =>
+      new Promise<boolean>((resolveProbe) => {
+        let socket: dgram.Socket | null = null;
+        let settled = false;
+        const settle = (sent: boolean) => {
+          if (settled) return;
+          settled = true;
+          if (!sent) closeSocket(socket);
+          resolveProbe(sent);
+        };
+        try {
+          const candidate = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+          socket = candidate;
+          sockets.add(candidate);
+          candidate.on('message', (_msg, rinfo) => {
+            if (rinfo.address && isPrivateIpv4(rinfo.address)) sources.add(rinfo.address);
+          });
+          candidate.on('error', () => {
+            if (!settled) settle(false);
+            else closeSocket(candidate);
+          });
+          const sendSearches = () => {
+            if (finished) {
+              settle(false);
+              return;
+            }
+            if (address) {
+              try {
+                // 指定组播出口网卡；Windows 上需先 bind 再设置，否则可能报错。
+                candidate.setMulticastInterface(address);
+              } catch {
+                settle(false);
+                return;
+              }
+            }
+            let pending = SSDP_SEARCH_TARGETS.length;
+            let sent = 0;
+            const settleOne = (error?: Error | null) => {
+              if (!error) sent += 1;
+              pending -= 1;
+              if (pending === 0) settle(sent > 0);
+            };
+            for (const target of SSDP_SEARCH_TARGETS) {
+              try {
+                candidate.send(
+                  buildSsdpSearchPacket(target),
+                  SSDP_MULTICAST_PORT,
+                  SSDP_MULTICAST_ADDRESS,
+                  (error) => settleOne(error),
+                );
+              } catch (error) {
+                settleOne(error as Error);
+              }
+            }
+          };
+          if (address) candidate.bind(0, address, sendSearches);
+          else candidate.bind(0, sendSearches);
+        } catch {
+          settle(false);
         }
       });
-    } catch {
-      clearTimeout(timer);
-      finish();
-    }
+
+    const nets = (() => {
+      try {
+        return defaultLocalIpv4Nets();
+      } catch {
+        return [];
+      }
+    })();
+    void (async () => {
+      const results = await Promise.all(nets.map((net) => probeOn(net.address)));
+      if (finished) return;
+      // 没有可用本地网卡或逐个网卡发送全部失败时，退回默认路由发送兜底。
+      if (results.some(Boolean)) return;
+      await probeOn();
+    })();
   });
 }
 

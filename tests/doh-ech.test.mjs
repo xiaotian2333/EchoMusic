@@ -132,8 +132,8 @@ const makeResponse = (query, records, rcode = 0) => {
 };
 
 const makeEchConfig = (seed) => Buffer.from(`ech-${seed}`, 'utf8');
-const configAnswer = (config) => ({
-  owner: 'stats.example',
+const configAnswer = (config, owner = 'stats.example') => ({
+  owner,
   rdata: serviceRdata({ params: [echParam([config])] }),
 });
 const emptyAnswer = () => ({
@@ -401,6 +401,127 @@ test('all-empty HTTPS replies produce a short negative cache, refresh bypasses a
     f.resolver.lookupEchConfig('stats.example', { refresh: true }),
   ]);
   assert.equal(count, 2);
+});
+
+test('HTTPS parser skips Answer-section RRSIG and lookup falls back across priority candidates', async () => {
+  const query = proto.encodeDohQuery('stats.example', 65);
+  const unsupported = Buffer.from('unsupported-ech', 'utf8');
+  const good = makeEchConfig('second-priority');
+  const rdataFirst = serviceRdata({ priority: 5, params: [echParam([unsupported])] });
+  const rdataSecond = serviceRdata({ priority: 20, params: [echParam([good])] });
+  const parsed = proto.parseDohResponse(
+    makeResponse(query, [
+      { type: 46, owner: 'stats.example', ttl: 300, rdata: Buffer.from([0x01, 0x02, 0x03]) },
+      { owner: 'stats.example', rdata: rdataFirst },
+      { owner: 'stats.example', rdata: rdataSecond },
+    ]),
+    { type: 65 },
+  );
+  assert.deepEqual(parsed.echConfigs, [listOf(unsupported), listOf(good)]);
+  assert.deepEqual(parsed.echConfig, listOf(unsupported));
+
+  const f = createFixture();
+  f.resolver.setDohResolverConfig('https://doh.example/dns-query', 'custom');
+  f.resolver.setEchConfigValidator((config) => config.equals(listOf(good)));
+  let httpCalls = 0;
+  f.resolver.setDohHttpTransport(async (_endpoint, body) => {
+    httpCalls += 1;
+    return {
+      status: 200,
+      body: makeResponse(body, [
+        { type: 46, owner: 'stats.example', rdata: Buffer.from([0x09, 0x08]) },
+        { owner: 'stats.example', rdata: rdataFirst },
+        { owner: 'stats.example', rdata: rdataSecond },
+      ]),
+    };
+  });
+  const answer = await f.resolver.lookupEchConfig('stats.example');
+  assert.deepEqual(answer.echConfig, listOf(good), '首条 ECH 配置不受支持时应回退到次优记录');
+  assert.equal(httpCalls, 1, '同一 DoH 响应内回退不应再查询下一端点');
+});
+
+test('coalesced lookupEchConfig isolates caller abort signals and only aborts underlying query after all leave', async () => {
+  const f = createFixture();
+  f.resolver.setDohResolverConfig('https://doh.example/dns-query', 'custom');
+  const cfg = makeEchConfig('shared-signal');
+  let httpSignal;
+  let releaseHttp;
+  const gate = new Promise((resolve) => {
+    releaseHttp = resolve;
+  });
+  f.resolver.setDohHttpTransport(async (_endpoint, body, signal) => {
+    httpSignal = signal;
+    await gate;
+    return { status: 200, body: makeResponse(body, [configAnswer(cfg)]) };
+  });
+
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const first = f.resolver.lookupEchConfig('stats.example', { signal: firstController.signal });
+  const second = f.resolver.lookupEchConfig('stats.example', { signal: secondController.signal });
+  while (!httpSignal) await sleep(1);
+
+  firstController.abort();
+  await assert.rejects(first, (error) => error.name === 'AbortError');
+  assert.equal(httpSignal.aborted, false, '其他订阅方仍在等待时不得中止底层共享查询');
+
+  releaseHttp();
+  const secondAnswer = await second;
+  assert.deepEqual(secondAnswer.echConfig, listOf(cfg));
+
+  // 反向验证：后到的订阅方先取消也不影响先到订阅方拿到结果。
+  let releaseSecond;
+  const gate2 = new Promise((resolve) => {
+    releaseSecond = resolve;
+  });
+  f.resolver.setDohHttpTransport(async (_endpoint, body) => {
+    await gate2;
+    return { status: 200, body: makeResponse(body, [configAnswer(cfg, 'cache-b.example')]) };
+  });
+  const aController = new AbortController();
+  const bController = new AbortController();
+  const a = f.resolver.lookupEchConfig('cache-b.example', { signal: aController.signal });
+  const b = f.resolver.lookupEchConfig('cache-b.example', { signal: bController.signal });
+  await sleep(10);
+  bController.abort();
+  await assert.rejects(b, (error) => error.name === 'AbortError');
+  releaseSecond();
+  const aAnswer = await a;
+  assert.deepEqual(
+    aAnswer.echConfig,
+    listOf(cfg),
+    JSON.stringify({ error: aAnswer.error, provider: aAnswer.echProvider }),
+  );
+
+  // 全部订阅方取消时，底层共享查询收到 abort。
+  let lastSignal;
+  f.resolver.setDohHttpTransport(async (_endpoint, _body, signal) => {
+    lastSignal = signal;
+    await new Promise((resolve, reject) => {
+      signal.addEventListener(
+        'abort',
+        () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+        { once: true },
+      );
+    });
+    return { status: 200, body: Buffer.alloc(0) };
+  });
+  const allA = new AbortController();
+  const allB = new AbortController();
+  const allPendingA = f.resolver
+    .lookupEchConfig('all-cancel.example', { signal: allA.signal })
+    .catch((error) => error);
+  const allPendingB = f.resolver
+    .lookupEchConfig('all-cancel.example', { signal: allB.signal })
+    .catch((error) => error);
+  while (!lastSignal) await sleep(1);
+  allA.abort();
+  assert.equal(lastSignal.aborted, false);
+  allB.abort();
+  const [errA, errB] = await Promise.all([allPendingA, allPendingB]);
+  assert.equal(errA.name, 'AbortError');
+  assert.equal(errB.name, 'AbortError');
+  assert.equal(lastSignal.aborted, true, '最后一个订阅方取消后应中止底层共享查询');
 });
 
 test('selected provider scope restricts ECH lookups to that resolver and cache is independent', async () => {

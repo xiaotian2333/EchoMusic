@@ -25,6 +25,10 @@ url = "2.5"
 [build-dependencies]
 napi-build = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 直接使用 libc 的 XNU ABI 定义（rt_msghdr / sockaddr_dl / sysctl 常量），避免手写结构体布局出错。
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

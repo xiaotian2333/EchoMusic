@@ -21,8 +21,10 @@ export interface DohAddress {
 export interface ParsedDnsResponse {
   addresses: DohAddress[];
   ttlSeconds: number;
-  /** HTTPS(SVCB) ServiceMode 记录中可用的 ECHConfigList；仅在非空时携带。 */
+  /** HTTPS(SVCB) ServiceMode 记录中按优先级排序的首个可用 ECHConfigList；仅在非空时携带。 */
   echConfig?: Buffer;
+  /** 同一 origin 下全部候选 ECHConfigList（priority 升序），供底层不支持首选项时按序回退。 */
+  echConfigs?: Buffer[];
 }
 
 /** 响应必须匹配的查询信息；encodeDohQuery 的随机事务 ID 用 buffer.readUInt16BE(0) 获取。 */
@@ -308,9 +310,8 @@ const parseHttpsResponse = (
           priority: service.priority,
           config: service.config,
         });
-      } else {
-        throw new Error('DoH 响应报文无效');
       }
+      // Answer 段中 RRSIG(46) 等合法附加记录（如 DNSSEC 签名）直接跳过，与 A/AAAA 解析口径一致。
     }
     cursor = end;
   }
@@ -327,21 +328,27 @@ const parseHttpsResponse = (
     if (!added) break;
   }
 
-  let config: Buffer | null = null;
-  let preferred = 65535;
-  let ttlSeconds = CACHE_MAX_TTL_SECONDS;
+  let aliasTtlSeconds = CACHE_MAX_TTL_SECONDS;
+  const candidates: Array<{ priority: number; config: Buffer; ttl: number }> = [];
   for (const record of records) {
     if (!owners.has(record.owner)) continue;
     if (record.alias) {
-      ttlSeconds = Math.min(ttlSeconds, record.ttl);
-    } else if (record.config && (!config || record.priority < preferred)) {
-      preferred = record.priority;
-      config = record.config;
-      ttlSeconds = Math.min(ttlSeconds, record.ttl);
+      aliasTtlSeconds = Math.min(aliasTtlSeconds, record.ttl);
+    } else if (record.config) {
+      candidates.push({ priority: record.priority, config: record.config, ttl: record.ttl });
     }
   }
-  if (!config) return { addresses: [], ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS };
-  return { addresses: [], ttlSeconds, echConfig: config };
+  if (candidates.length === 0) {
+    return { addresses: [], ttlSeconds: NEGATIVE_CACHE_TTL_SECONDS };
+  }
+  // sort 在现代 JS 中为稳定排序：同 priority 保持报文原始顺序。
+  candidates.sort((a, b) => a.priority - b.priority);
+  const echConfigs = candidates.map((item) => item.config);
+  const ttlSeconds = candidates.reduce(
+    (minTtl, item) => Math.min(minTtl, item.ttl),
+    aliasTtlSeconds,
+  );
+  return { addresses: [], ttlSeconds, echConfig: echConfigs[0], echConfigs };
 };
 
 /** 解析 DoH 响应，提取 A/AAAA 或 HTTPS ECH 记录与 TTL；传入 expected 时严格校验事务 ID 与问题段。 */

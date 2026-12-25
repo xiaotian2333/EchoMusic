@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 
@@ -11,8 +14,77 @@ const code = transformSync(
 ).code;
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
-const { createSpeakerLanDetector, isIpv4OnLocalNets, isPrivateIpv4, normalizeSpeakerMac } =
-  mod.exports;
+const {
+  createSpeakerLanDetector,
+  isIpv4OnLocalNets,
+  isPrivateIpv4,
+  normalizeSpeakerMac,
+  sendLanSsdpProbe,
+} = mod.exports;
+
+const originalNetworkInterfaces = os.networkInterfaces;
+const originalCreateSocket = dgram.createSocket;
+
+function createFakeUdpSocket(behavior = {}) {
+  const socket = new EventEmitter();
+  socket.bindCalls = [];
+  socket.multicastCalls = [];
+  socket.sendCalls = [];
+  socket.closeCount = 0;
+  socket.bind = (port, address, callback) => {
+    if (typeof address === 'function') {
+      callback = address;
+      address = undefined;
+    }
+    socket.boundAddress = address;
+    socket.bindCalls.push({ port, address });
+    const result = behavior.bind ? behavior.bind({ port, address }) : { ok: true };
+    if (!result.ok) {
+      process.nextTick(() => socket.emit('error', result.error ?? new Error('bind failed')));
+      return;
+    }
+    if (callback) process.nextTick(callback);
+  };
+  socket.setMulticastInterface = (address) => {
+    socket.multicastCalls.push(address);
+    const failed =
+      typeof behavior.multicastError === 'function'
+        ? behavior.multicastError(address)
+        : behavior.multicastError;
+    if (failed) throw new Error('setMulticastInterface failed');
+  };
+  socket.send = (packet, port, host, callback) => {
+    socket.sendCalls.push({ packet: packet.toString(), port, host });
+    if (callback) process.nextTick(() => callback(null));
+    if (behavior.respondWith) {
+      const response =
+        typeof behavior.respondWith === 'function'
+          ? behavior.respondWith(socket.boundAddress)
+          : behavior.respondWith;
+      if (response) {
+        process.nextTick(() =>
+          socket.emit('message', Buffer.from('HTTP/1.1 200 OK'), {
+            address: response,
+            port: 1900,
+          }),
+        );
+      }
+    }
+  };
+  socket.close = () => {
+    socket.closeCount += 1;
+  };
+  return socket;
+}
+
+function installNetworkFakes(t, { interfaces, socketFactory }) {
+  os.networkInterfaces = () => interfaces;
+  dgram.createSocket = () => socketFactory();
+  t.after(() => {
+    os.networkInterfaces = originalNetworkInterfaces;
+    dgram.createSocket = originalCreateSocket;
+  });
+}
 
 test('normalizeSpeakerMac 归一化分隔符与大小写并拒绝非法 MAC', () => {
   assert.equal(normalizeSpeakerMac('a4:39:b3:37:9e:ab'), 'A439B3379EAB');
@@ -101,4 +173,131 @@ test('内网检测：音箱不在本机子网 ARP、无 MAC 或 ARP 为空时判
   });
   assert.equal((await noMac({ deviceId: 'spk', mac: '' })).onLan, false);
   assert.equal(probed, false);
+});
+
+test('sendLanSsdpProbe 遍历本地物理网卡并逐个设置组播出口发送 M-SEARCH', async (t) => {
+  const created = [];
+  installNetworkFakes(t, {
+    interfaces: {
+      'vEthernet (Default Switch)': [
+        { family: 'IPv4', address: '172.26.192.1', netmask: '255.255.255.0', internal: false },
+      ],
+      WLAN: [{ family: 'IPv4', address: '192.168.1.9', netmask: '255.255.255.0', internal: false }],
+      Ethernet: [
+        { family: 'IPv4', address: '10.0.0.5', netmask: '255.255.255.0', internal: false },
+      ],
+      'Loopback Pseudo-Interface 1': [
+        { family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true },
+      ],
+    },
+    socketFactory: () => {
+      const socket = createFakeUdpSocket({
+        respondWith: (address) => (address === '192.168.1.9' ? '192.168.1.50' : '10.0.0.50'),
+      });
+      created.push(socket);
+      return socket;
+    },
+  });
+
+  const sources = await sendLanSsdpProbe(100);
+  assert.deepEqual(created.map((socket) => socket.bindCalls[0].address).sort(), [
+    '10.0.0.5',
+    '192.168.1.9',
+  ]);
+  for (const socket of created) {
+    const address = socket.bindCalls[0].address;
+    assert.deepEqual(socket.multicastCalls, [address], '每个网卡应设置对应的组播出口');
+    assert.equal(socket.sendCalls.length, 2);
+    assert.ok(
+      socket.sendCalls.every((call) => call.port === 1900 && call.host === '239.255.255.250'),
+    );
+    const targets = socket.sendCalls.map(
+      (call) => /(?:^|\r\n)ST: ([^\r\n]+)/.exec(call.packet)?.[1],
+    );
+    assert.deepEqual(targets, ['upnp:rootdevice', 'ssdp:all']);
+    assert.ok(socket.closeCount >= 1, '探测结束后应关闭套接字');
+  }
+  assert.deepEqual([...sources].sort(), ['10.0.0.50', '192.168.1.50']);
+});
+
+test('sendLanSsdpProbe 单个网卡 bind/组播设置失败不影响其他网卡发送', async (t) => {
+  const created = [];
+  installNetworkFakes(t, {
+    interfaces: {
+      WLAN: [{ family: 'IPv4', address: '192.168.1.9', netmask: '255.255.255.0', internal: false }],
+      Ethernet: [
+        { family: 'IPv4', address: '10.0.0.5', netmask: '255.255.255.0', internal: false },
+      ],
+      Bad: [{ family: 'IPv4', address: '172.16.0.7', netmask: '255.255.255.0', internal: false }],
+    },
+    socketFactory: () => {
+      const socket = createFakeUdpSocket({
+        bind: ({ address }) => ({ ok: address !== '172.16.0.7' }),
+        multicastError: (address) => address === '10.0.0.5',
+        respondWith: '192.168.1.50',
+      });
+      created.push(socket);
+      return socket;
+    },
+  });
+
+  const sources = await sendLanSsdpProbe(100);
+  const wlan = created.find((socket) => socket.bindCalls[0]?.address === '192.168.1.9');
+  const ethernet = created.find((socket) => socket.bindCalls[0]?.address === '10.0.0.5');
+  const bad = created.find((socket) => socket.bindCalls[0]?.address === '172.16.0.7');
+  assert.equal(wlan.sendCalls.length, 2);
+  assert.equal(ethernet.sendCalls.length, 0);
+  assert.deepEqual(ethernet.multicastCalls, ['10.0.0.5']);
+  assert.equal(bad.sendCalls.length, 0);
+  assert.deepEqual(bad.multicastCalls, []);
+  assert.ok(ethernet.closeCount >= 1 && bad.closeCount >= 1);
+  assert.deepEqual(sources, ['192.168.1.50']);
+});
+
+test('sendLanSsdpProbe 指定网卡全部失败时退回默认路由发送兜底', async (t) => {
+  const created = [];
+  installNetworkFakes(t, {
+    interfaces: {
+      WLAN: [{ family: 'IPv4', address: '192.168.1.9', netmask: '255.255.255.0', internal: false }],
+    },
+    socketFactory: () => {
+      const socket = createFakeUdpSocket({
+        bind: ({ address }) => ({ ok: address !== '192.168.1.9' }),
+        respondWith: '192.168.1.88',
+      });
+      created.push(socket);
+      return socket;
+    },
+  });
+
+  const sources = await sendLanSsdpProbe(100);
+  assert.equal(created.length, 2);
+  assert.deepEqual(created[0].bindCalls, [{ port: 0, address: '192.168.1.9' }]);
+  assert.deepEqual(created[1].bindCalls, [{ port: 0, address: undefined }]);
+  assert.deepEqual(created[1].multicastCalls, [], '默认兜底不指定组播出口');
+  assert.equal(created[1].sendCalls.length, 2);
+  assert.ok(created[0].closeCount >= 1 && created[1].closeCount >= 1);
+  assert.deepEqual(sources, ['192.168.1.88']);
+});
+
+test('sendLanSsdpProbe 无可用局域网网卡时使用默认发送兜底', async (t) => {
+  const created = [];
+  installNetworkFakes(t, {
+    interfaces: {
+      'Loopback Pseudo-Interface 1': [
+        { family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true },
+      ],
+    },
+    socketFactory: () => {
+      const socket = createFakeUdpSocket({ respondWith: '192.168.1.66' });
+      created.push(socket);
+      return socket;
+    },
+  });
+
+  const sources = await sendLanSsdpProbe(100);
+  assert.equal(created.length, 1);
+  assert.deepEqual(created[0].bindCalls, [{ port: 0, address: undefined }]);
+  assert.equal(created[0].sendCalls.length, 2);
+  assert.deepEqual(sources, ['192.168.1.66']);
 });

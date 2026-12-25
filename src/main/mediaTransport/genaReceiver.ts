@@ -12,8 +12,48 @@
  */
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
+import os from 'node:os';
 
 const MAX_EVENT_BYTES = 1024 * 1024;
+
+function localNetworkSignature(): string {
+  try {
+    const parts: string[] = [];
+    for (const [name, ifaces] of Object.entries(os.networkInterfaces() ?? {})) {
+      for (const iface of ifaces ?? []) {
+        if (iface.family === 'IPv4') parts.push(`${name}:${iface.address}`);
+      }
+    }
+    parts.sort();
+    return parts.join(',');
+  } catch {
+    return '';
+  }
+}
+
+function localIpv4Addresses(): string[] {
+  try {
+    const addresses = new Set<string>();
+    for (const ifaces of Object.values(os.networkInterfaces() ?? {})) {
+      for (const iface of ifaces ?? []) {
+        if (iface.family === 'IPv4' && iface.address) addresses.add(iface.address);
+      }
+    }
+    return [...addresses];
+  } catch {
+    return [];
+  }
+}
+
+/** EADDRNOTAVAIL 兜底：优先最新解析出的不同地址，否则退回其他本机地址或通配监听。 */
+function resolveFallbackBindHost(targetHost: string, freshResolvedHost: string): string {
+  if (freshResolvedHost && freshResolvedHost !== targetHost) return freshResolvedHost;
+  const addresses = localIpv4Addresses().filter((address) => address !== targetHost);
+  const nonLoopback = addresses.find((address) => !address.startsWith('127.'));
+  if (nonLoopback) return nonLoopback;
+  if (addresses[0]) return addresses[0];
+  return targetHost === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0';
+}
 interface SubscriptionGrant {
   sid: string;
 }
@@ -49,6 +89,8 @@ export class GenaReceiver {
   private bindHost: string;
   /** 已触发 EADDRNOTAVAIL 的地址，回退成功后不再反复重试它导致健康监听被重启。 */
   private unavailableBindHost: string | null = null;
+  /** 标记 unavailableBindHost 时的网卡地址快照；网卡变化或旧 IP 恢复后历史标记失效。 */
+  private unavailableNetworkSignature: string | null = null;
   private server: http.Server | null = null;
   private boundPort = 0;
   private startFlight: Promise<number> | null = null;
@@ -92,7 +134,14 @@ export class GenaReceiver {
 
   /** 生成回调 URL。传入稳定 token 时，宿主可在订阅完成前 arm 它。 */
   callbackUrl(instance: string, token = this.randToken()): string {
-    return `http://${this.bindHost}:${this.boundPort}/gena/${instance}/${encodeURIComponent(token)}`;
+    return `http://${this.callbackHost()}:${this.boundPort}/gena/${instance}/${encodeURIComponent(token)}`;
+  }
+
+  private callbackHost(): string {
+    if (this.bindHost !== '0.0.0.0') return this.bindHost;
+    // 通配监听地址不能作为设备回调主机，改用当前可用本机 IPv4/回环地址。
+    const addresses = localIpv4Addresses();
+    return addresses.find((address) => !address.startsWith('127.')) || addresses[0] || '127.0.0.1';
   }
 
   private randToken(): string {
@@ -131,6 +180,14 @@ export class GenaReceiver {
   private async startNow(port: number): Promise<number> {
     const targetHost = this.resolveTargetHost();
     if (
+      this.unavailableBindHost &&
+      (this.unavailableBindHost !== targetHost ||
+        this.unavailableNetworkSignature !== localNetworkSignature())
+    ) {
+      this.unavailableBindHost = null;
+      this.unavailableNetworkSignature = null;
+    }
+    if (
       this.server &&
       this.boundPort &&
       (this.bindHost === targetHost || this.unavailableBindHost === targetHost)
@@ -140,21 +197,29 @@ export class GenaReceiver {
     // 网卡切换后原绑定地址可能已不属于本机，换绑当前地址并保留订阅授权表。
     if (this.server) await this.closeListener();
 
+    this.bindHost = targetHost;
     try {
-      this.bindHost = targetHost;
       return await this.listenOnce(port, targetHost);
     } catch (error) {
-      // 固定 bindHost 或动态解析结果失效（EADDRNOTAVAIL）时，按最新解析结果再试一次。
+      // 固定 bindHost 或动态解析结果失效（EADDRNOTAVAIL）时不能原样重试同一地址：
+      // 优先用最新解析出的不同地址，否则真正回退到其他本机地址或通配监听。
       if ((error as NodeJS.ErrnoException)?.code !== 'EADDRNOTAVAIL') throw error;
       this.unavailableBindHost = targetHost;
-      const fallbackHost = this.options.resolveBindHost?.() || this.options.bindHost || '';
+      this.unavailableNetworkSignature = localNetworkSignature();
+      let freshHost = '';
+      try {
+        freshHost = this.options.resolveBindHost?.() || this.options.bindHost || '';
+      } catch {
+        freshHost = '';
+      }
+      const fallbackHost = resolveFallbackBindHost(targetHost, freshHost);
       if (!fallbackHost || fallbackHost === targetHost) throw error;
       this.options.log?.(
         'warn',
         `GENA 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），改用 ${fallbackHost}`,
       );
       this.bindHost = fallbackHost;
-      return this.listenOnce(port, fallbackHost);
+      return await this.listenOnce(port, fallbackHost);
     }
   }
 
@@ -235,6 +300,7 @@ export class GenaReceiver {
   private async stopNow(): Promise<void> {
     await this.startFlight?.catch(() => undefined);
     this.unavailableBindHost = null;
+    this.unavailableNetworkSignature = null;
     await this.closeListener();
   }
 

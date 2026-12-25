@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
+import os from 'node:os';
 
 const compile = (path, dependencies = {}) => {
   const module = { exports: {} };
@@ -28,6 +29,7 @@ const didl = compile('../src/main/mediaTransport/didlLite.ts');
 const gena = compile('../src/main/mediaTransport/genaReceiver.ts', {
   'node:http': http,
   'node:crypto': { randomBytes },
+  'node:os': os,
 });
 const { DlnaBackend } = compile('../src/main/mediaTransport/dlnaAdapter.ts', {
   events: { EventEmitter },

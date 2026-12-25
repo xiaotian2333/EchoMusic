@@ -121,6 +121,7 @@ export interface EchTransportDeps {
   ordinaryPost: (
     url: string,
     options: {
+      method: string;
       body: Buffer;
       headers: Record<string, string>;
       timeoutMs: number;
@@ -134,7 +135,10 @@ export interface EchTransportDeps {
   echPost: (input: NativeEchPostInput) => Promise<NativeEchPostOutput>;
   cancelEchPost: (id: number) => boolean;
   resolveProxies: (url: string) => Promise<string[]>;
-  resolveDirectIps: (host: string) => Promise<{ ips: string[]; failed: boolean }>;
+  resolveDirectIps: (
+    host: string,
+    options?: { signal?: AbortSignal },
+  ) => Promise<{ ips: string[]; failed: boolean }>;
   isDohOff: () => boolean;
   isNativeAvailable: () => boolean;
   maxConcurrentNative?: number;
@@ -150,7 +154,8 @@ const LIMIT = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 30_000;
 const MAX_CONCURRENT_NATIVE = 32;
-const BODYLESS_STATUS_CODES = new Set([101, 204, 205, 304]);
+// Response 构造器只接受 200..599；101 属协议切换中间状态，不能作为最终 Fetch 响应构造。
+const BODYLESS_STATUS_CODES = new Set([204, 205, 304]);
 
 const isOrdinaryFirst = (policy: EchPolicy): boolean =>
   policy === EchPolicy.OnConnectionFailure || policy === EchPolicy.OnConnectionFailureReadOnly;
@@ -195,6 +200,20 @@ const toBodyBuffer = (body?: string | Uint8Array): Buffer => {
 const toPublicErrorMessage = (result: OrdinaryPostResult): string => {
   if (result.errorMessage) return result.errorMessage;
   return `HTTP ${result.status}`;
+};
+
+const createHttpResponse = (
+  status: number,
+  body: Buffer,
+  headers: Record<string, string>,
+): EchResponse => {
+  if (!Number.isInteger(status) || status < 200 || status > 599) {
+    throw new Error(`Invalid HTTP status: ${status}`);
+  }
+  return new Response(BODYLESS_STATUS_CODES.has(status) ? null : new Uint8Array(body), {
+    status,
+    headers,
+  }) as EchResponse;
 };
 
 /** 通用 ECH 请求工厂：依赖全部可注入，生产与单测共用同一状态机。 */
@@ -247,21 +266,39 @@ export const createEchTransport = (deps: EchTransportDeps) => {
 
     const cancelNative = () => {
       if (currentNativeId) {
-        deps.cancelEchPost(currentNativeId);
+        const id = currentNativeId;
         currentNativeId = 0;
+        activeNativeIds.delete(id);
+        deps.cancelEchPost(id);
       }
+    };
+
+    const buildAbortError = (): EchRequestError => {
+      if (expiredByDeadline) {
+        if (stage === 'lookup') diagnostics.lookupFailed = true;
+        return new EchRequestError(
+          stage === 'lookup' ? 'ECH 配置查询超时' : 'ECH request timeout',
+          'timeout',
+          diagnostics,
+        );
+      }
+      return new EchRequestError('ECH request cancelled', 'cancelled', diagnostics);
+    };
+
+    const onRootAbort = () => {
+      cancelNative();
+      rejectOuter?.(buildAbortError());
     };
 
     const onExternalAbort = () => {
       rootController.abort();
-      cancelNative();
-      rejectOuter?.(new EchRequestError('ECH request cancelled', 'cancelled', diagnostics));
     };
 
     const cleanup = () => {
       settled = true;
       clearTimeout(deadlineTimer);
       init.signal?.removeEventListener('abort', onExternalAbort);
+      rootController.signal.removeEventListener('abort', onRootAbort);
       activeControllers.delete(rootController);
       cancelNative();
     };
@@ -270,23 +307,19 @@ export const createEchTransport = (deps: EchTransportDeps) => {
       if (settled) return;
       expiredByDeadline = true;
       rootController.abort();
-      cancelNative();
-      if (stage === 'lookup') {
-        diagnostics.lookupFailed = true;
-        rejectOuter?.(new EchRequestError('ECH 配置查询超时', 'timeout', diagnostics));
-      } else {
-        rejectOuter?.(new EchRequestError('ECH request timeout', 'timeout', diagnostics));
-      }
     }, timeoutMs);
-
-    if (init.signal?.aborted) {
-      onExternalAbort();
-    } else {
-      init.signal?.addEventListener('abort', onExternalAbort, { once: true });
-    }
 
     const runPromise = new Promise<EchResponse>((resolve, reject) => {
       rejectOuter = reject;
+      // 统一由 rootController 的 abort 事件取消原生任务并拒绝外层 Promise，
+      // 覆盖外部取消、路由切换 cancelAll、请求超时及预中止 signal。
+      rootController.signal.addEventListener('abort', onRootAbort, { once: true });
+      if (init.signal?.aborted) {
+        onExternalAbort();
+        return;
+      }
+      init.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
       void (async () => {
         // 直通普通请求：Disabled、DoH 已关闭、非 POST 方法或原生通道不可用（Required 除外）。
         if (
@@ -309,6 +342,7 @@ export const createEchTransport = (deps: EchTransportDeps) => {
       ): Promise<EchResponse> {
         stage = 'ordinary';
         const outcome = await deps.ordinaryPost(rawUrl, {
+          method,
           body,
           headers,
           timeoutMs: Math.max(1, ordinaryTimeoutMs),
@@ -330,10 +364,16 @@ export const createEchTransport = (deps: EchTransportDeps) => {
             for (const [key, value] of Object.entries(outcome.headers)) {
               if (!/[\r\n]/.test(value)) responseHeaders[key] = value;
             }
-            const response = new Response(
-              BODYLESS_STATUS_CODES.has(outcome.status) ? null : new Uint8Array(outcome.body),
-              { status: outcome.status, headers: responseHeaders },
-            ) as EchResponse;
+            let response: EchResponse;
+            try {
+              response = createHttpResponse(outcome.status, outcome.body, responseHeaders);
+            } catch (error) {
+              throw new EchRequestError(
+                error instanceof Error ? error.message : String(error),
+                'protocol',
+                diagnostics,
+              );
+            }
             response.echDiagnostics = cloneDiagnostics(diagnostics);
             return response;
           }
@@ -420,20 +460,46 @@ export const createEchTransport = (deps: EchTransportDeps) => {
         }
 
         stage = 'ech';
-        const proxyUrls = (await deps.resolveProxies(rawUrl)).filter(
-          (item): item is string => typeof item === 'string',
-        );
+        const throwIfStopped = (): void => {
+          if (expiredByDeadline || remaining() <= 0) {
+            throw new EchRequestError('ECH request timeout', 'timeout', diagnostics);
+          }
+          if (settled || rootController.signal.aborted) {
+            throw new EchRequestError('ECH request cancelled', 'cancelled', diagnostics);
+          }
+        };
+        let proxyUrls: string[] = [];
+        try {
+          proxyUrls = (await deps.resolveProxies(rawUrl)).filter(
+            (item): item is string => typeof item === 'string',
+          );
+        } catch (error) {
+          throwIfStopped();
+          throw new EchRequestError(
+            error instanceof Error ? error.message : String(error),
+            'transport',
+            diagnostics,
+          );
+        }
+        throwIfStopped();
         const proxies = proxyUrls.length > 0 ? proxyUrls : [''];
         let directResolve = { ips: [] as string[], failed: false };
         if (proxies.includes('')) {
-          directResolve = await deps.resolveDirectIps(url.hostname);
-        }
-        if (settled || rootController.signal.aborted) {
-          if (expiredByDeadline) {
-            throw new EchRequestError('ECH request timeout', 'timeout', diagnostics);
+          try {
+            directResolve = await deps.resolveDirectIps(url.hostname, {
+              signal: rootController.signal,
+            });
+          } catch (error) {
+            throwIfStopped();
+            throw new EchRequestError(
+              error instanceof Error ? error.message : String(error),
+              'transport',
+              diagnostics,
+            );
           }
-          throw new EchRequestError('ECH request cancelled', 'cancelled', diagnostics);
         }
+        // 直连 IP 解析与代理解析同样消耗总预算，耗尽时不得再以 timeoutMs=1 发起原生请求。
+        throwIfStopped();
 
         if (activeNativeIds.size >= maxConcurrent) {
           throw new EchRequestError('ECH transport unavailable', 'transport', diagnostics);
@@ -455,20 +521,40 @@ export const createEchTransport = (deps: EchTransportDeps) => {
             resolveIps: directResolve.ips,
             directResolveFailed: directResolve.failed,
           });
+        } catch (error) {
+          if (outputSettledOrStopped()) throw buildAbortError();
+          throw new EchRequestError(
+            error instanceof Error ? error.message : String(error),
+            'transport',
+            diagnostics,
+          );
         } finally {
           activeNativeIds.delete(id);
           if (currentNativeId === id) currentNativeId = 0;
         }
 
+        function outputSettledOrStopped(): boolean {
+          return settled || rootController.signal.aborted || expiredByDeadline;
+        }
+
+        if (outputSettledOrStopped()) {
+          throw buildAbortError();
+        }
         if (output.status) {
           const responseHeaders: Record<string, string> = {};
           for (const [key, value] of Object.entries(output.headers || {})) {
             if (!/[\r\n]/.test(value)) responseHeaders[key] = value;
           }
-          const response = new Response(
-            BODYLESS_STATUS_CODES.has(output.status) ? null : new Uint8Array(output.body),
-            { status: output.status, headers: responseHeaders },
-          ) as EchResponse;
+          let response: EchResponse;
+          try {
+            response = createHttpResponse(output.status, output.body, responseHeaders);
+          } catch (error) {
+            throw new EchRequestError(
+              error instanceof Error ? error.message : String(error),
+              'protocol',
+              diagnostics,
+            );
+          }
           response.echDiagnostics = cloneDiagnostics(diagnostics);
           return response;
         }
@@ -606,6 +692,7 @@ const createOrdinarySessionPost = () => {
   return async (
     url: string,
     options: {
+      method: string;
       body: Buffer;
       headers: Record<string, string>;
       timeoutMs: number;
@@ -672,7 +759,7 @@ const createOrdinarySessionPost = () => {
       try {
         request = net.request({
           url,
-          method: 'POST',
+          method: options.method || 'POST',
           headers: options.headers,
           session,
           redirect: 'manual',
@@ -777,14 +864,33 @@ const createOrdinarySessionPost = () => {
   };
 };
 
-const lookupDirectIps = (host: string): Promise<{ ips: string[]; failed: boolean }> =>
-  new Promise((resolve) => {
+const lookupDirectIps = (
+  host: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<{ ips: string[]; failed: boolean }> =>
+  new Promise((resolve, reject) => {
+    const signal = options.signal;
     const lookupFn = getDohLookup();
+    if (signal?.aborted) {
+      reject(new Error('Direct IP lookup aborted'));
+      return;
+    }
     if (!lookupFn) {
       resolve({ ips: [], failed: false });
       return;
     }
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Direct IP lookup aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     lookupFn(host, { all: true }, (error, address) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener('abort', onAbort);
       if (error || !Array.isArray(address)) {
         resolve({ ips: [], failed: true });
         return;
@@ -815,6 +921,6 @@ onDohRouteChange(() => {
   routeAwareTransport.cancelAll();
 });
 
-/** 通用 ECH POST 入口：按 policy 执行普通首跳与 ECH 回退/强制逻辑，返回标准 Response。 */
+/** 通用请求入口：POST 按 policy 执行普通首跳与 ECH 回退/强制逻辑，其他方法按原 method 直通普通网络栈。 */
 export const requestWithEch = (url: string, init: EchRequestInit = {}): Promise<EchResponse> =>
   routeAwareTransport.request(url, init);

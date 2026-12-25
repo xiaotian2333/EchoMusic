@@ -23,9 +23,7 @@ import { VOLUME_GUARD_MS, defaultSchedule } from './drivers/driverUtils';
 import { RemoteMediaDriverBase } from './drivers/remoteMediaDriverBase';
 import type {
   AirplayScanStats,
-  AirplayTarget,
   BeginRouteSessionInput,
-  DlnaTarget,
   DriverStatePayload,
   HostTrackMeta,
   OutputHostDeps,
@@ -34,7 +32,6 @@ import type {
   SessionDriverContext,
   SessionPlaybackPatch,
   SessionProtocolDriver,
-  XiaomiTarget,
 } from './drivers/types';
 import type { DlnaDeviceEntry } from './drivers/types';
 import type { XiaomiDeviceInfo } from '../../shared/xiaomiCast';
@@ -287,9 +284,7 @@ export class OutputHost implements SessionDriverContext {
   targets(): OutputTargetEntry[] {
     return [
       ...this.localDevices,
-      ...this.dlnaDriver.targetEntries(),
-      ...this.airplayDriver.targetEntries(),
-      ...this.xiaomiDriver.targetEntries(),
+      ...this.sessionDrivers.flatMap((driver) => driver.targetEntries()),
     ];
   }
 
@@ -374,12 +369,10 @@ export class OutputHost implements SessionDriverContext {
     }
     if (this.localPlaybackFlights > 0 || this.deps.local.multiSource?.())
       return { ok: false, error: '多路播放仅支持本地输出，请先停止多路播放' };
-    const dlna: DlnaTarget | undefined = this.dlnaDriver.getTarget(targetId);
-    if (dlna) return this.dlnaDriver.connect(dlna);
-    const airplay: AirplayTarget | undefined = this.airplayDriver.getTarget(targetId);
-    if (airplay) return this.airplayDriver.connect(airplay, pin);
-    const xiaomi: XiaomiTarget | undefined = this.xiaomiDriver.getTarget(targetId);
-    if (xiaomi) return this.xiaomiDriver.connect(xiaomi, initialMedia);
+    for (const driver of this.sessionDrivers) {
+      const connected = await driver.connectTarget(targetId, { pin, initialMedia });
+      if (connected) return connected;
+    }
     return { ok: false, error: '设备不在当前发现结果里' };
   }
 
@@ -602,13 +595,7 @@ export class OutputHost implements SessionDriverContext {
   /** 测试和运行时共用的一次状态轮询：按当前协议分发给对应驱动。 */
   async pollOnce(): Promise<void> {
     if (this.shuttingDown || this.link !== 'up') return;
-    if (this.mode === 'xiaomi') {
-      await this.xiaomiDriver.pollOnce();
-      return;
-    }
-    if (this.mode === 'dlna') {
-      await this.dlnaDriver.pollOnce();
-    }
+    await this.driverForMode(this.mode)?.pollOnce();
   }
 
   loseLink(reason: string): Promise<void> {
@@ -646,10 +633,8 @@ export class OutputHost implements SessionDriverContext {
     this.commands.bump();
     this.sessionToken += 1;
     this.stopTimers();
-    await this.dlnaDriver.stopSession();
-    await this.xiaomiDriver.stopSession();
-    if (this.mode === 'airplay') {
-      await this.airplayDriver.stopSession();
+    for (const driver of this.sessionDrivers) {
+      await driver.stopSession();
     }
     this.deps.media?.revokeSession(this.mediaSessionId);
     this.activeToken = null;

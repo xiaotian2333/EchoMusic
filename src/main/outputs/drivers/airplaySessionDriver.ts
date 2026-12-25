@@ -148,6 +148,14 @@ export class AirplaySessionDriver extends SessionDriverBase {
     return this.targets.get(targetId);
   }
 
+  override async connectTarget(
+    targetId: string,
+    options: { pin?: string },
+  ): Promise<{ ok: boolean; error?: string } | null> {
+    const target = this.getTarget(targetId);
+    return target ? this.connect(target, options.pin) : null;
+  }
+
   startScan(): void {
     const { ctx } = this;
     if (!ctx.wantsScan) return;

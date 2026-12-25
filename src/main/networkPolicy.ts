@@ -104,12 +104,16 @@ const ensureDohHttpTransport = () => {
 };
 
 /** 应用安全 DNS：Chromium 全网络栈强制 DoH，并同步 Node 直连出口的解析器配置。 */
-const applyDohPolicy = async (settings: NetworkSettings) => {
+const applyDohPolicy = async (settings: NetworkSettings, proxyRouteChanged = false) => {
   const dohUrls = resolveNetworkDohUrls(settings);
   const secureDnsMode: 'off' | 'automatic' | 'secure' =
     settings.dohProvider === 'off' ? 'off' : dohUrls.length ? 'secure' : 'automatic';
   const policyKey = [secureDnsMode, ...dohUrls].join('\0');
-  if (policyKey === appliedDohPolicyKey) return;
+  if (policyKey === appliedDohPolicyKey) {
+    // DoH 服务器列表未变但代理规则/凭证已变化：仍需清空 ECH/DNS 缓存并通知在途 ECH 请求取消重路由。
+    if (proxyRouteChanged) clearDohResolverCache();
+    return;
+  }
   ensureDohHttpTransport();
   app.configureHostResolver({
     secureDnsMode,
@@ -215,6 +219,7 @@ export const updateNetworkPolicy = async (
   settings: NetworkSettings,
   proxyPassword = currentProxyPassword,
 ) => {
+  const previousProxyKey = getProxyKey(currentSettings);
   if (
     settings.proxyUsername !== currentSettings.proxyUsername ||
     proxyPassword !== currentProxyPassword
@@ -223,12 +228,13 @@ export const updateNetworkPolicy = async (
   }
   currentSettings = settings;
   currentProxyPassword = proxyPassword;
+  const proxyRouteChanged = previousProxyKey !== getProxyKey(settings);
   const task = applyQueue.then(async () => {
     // 先应用代理再切换 DoH：DoH 查询由 Chromium session 发出，需要读到新的代理配置。
     await Promise.all(
       [...registeredSessions].map((networkSession) => applyToSession(networkSession, true)),
     );
-    await applyDohPolicy(settings);
+    await applyDohPolicy(settings, proxyRouteChanged);
   });
   applyQueue = task.catch(() => undefined);
   await task;

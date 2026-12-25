@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 
@@ -366,5 +367,128 @@ test('GENA receiver retries with a fresh resolved address when the previous one 
     assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
   } finally {
     http.Server.prototype.listen = originalListen;
+  }
+});
+
+test('GENA receiver EADDRNOTAVAIL fallback uses a different local address when resolveBindHost repeats', async () => {
+  const originalListen = http.Server.prototype.listen;
+  const originalNetworkInterfaces = os.networkInterfaces;
+  const attemptedHosts = [];
+  http.Server.prototype.listen = function (port, host, ...rest) {
+    attemptedHosts.push(host);
+    if (host === '192.0.2.55') {
+      process.nextTick(() => {
+        const error = new Error('listen EADDRNOTAVAIL 192.0.2.55');
+        error.code = 'EADDRNOTAVAIL';
+        this.emit('error', error);
+      });
+      return this;
+    }
+    return originalListen.call(this, port, host, ...rest);
+  };
+  os.networkInterfaces = () => ({
+    lo: [{ family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true }],
+  });
+  const receiver = new GenaReceiver({ resolveBindHost: () => '192.0.2.55', log: () => {} });
+  try {
+    const port = await receiver.start(0);
+    assert.ok(port > 0);
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1']);
+    assert.equal(receiver.bindHost, '127.0.0.1');
+    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+  } finally {
+    http.Server.prototype.listen = originalListen;
+    os.networkInterfaces = originalNetworkInterfaces;
+    await receiver.stop();
+  }
+});
+
+test('GENA receiver EADDRNOTAVAIL fallback uses wildcard listen when no local address is enumerable', async () => {
+  const originalListen = http.Server.prototype.listen;
+  const originalNetworkInterfaces = os.networkInterfaces;
+  const attemptedHosts = [];
+  http.Server.prototype.listen = function (port, host, ...rest) {
+    attemptedHosts.push(host);
+    if (host === '192.0.2.55') {
+      process.nextTick(() => {
+        const error = new Error('listen EADDRNOTAVAIL 192.0.2.55');
+        error.code = 'EADDRNOTAVAIL';
+        this.emit('error', error);
+      });
+      return this;
+    }
+    return originalListen.call(this, port, host, ...rest);
+  };
+  os.networkInterfaces = () => ({});
+  const receiver = new GenaReceiver({ resolveBindHost: () => '192.0.2.55', log: () => {} });
+  try {
+    const port = await receiver.start(0);
+    assert.ok(port > 0);
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '0.0.0.0']);
+    assert.equal(receiver.bindHost, '0.0.0.0');
+    assert.equal(receiver.server.address().address, '0.0.0.0');
+    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+  } finally {
+    http.Server.prototype.listen = originalListen;
+    os.networkInterfaces = originalNetworkInterfaces;
+    await receiver.stop();
+  }
+});
+
+test('GENA receiver rebinds a previously unavailable host after the network restores it', async () => {
+  const originalListen = http.Server.prototype.listen;
+  const originalNetworkInterfaces = os.networkInterfaces;
+  const attemptedHosts = [];
+  let networkState = {
+    eth0: [{ family: 'IPv4', address: '192.168.1.9', netmask: '255.255.255.0', internal: false }],
+  };
+  let restored = false;
+  http.Server.prototype.listen = function (port, host, ...rest) {
+    attemptedHosts.push(host);
+    if (host === '192.0.2.55') {
+      if (!restored) {
+        process.nextTick(() => {
+          const error = new Error('listen EADDRNOTAVAIL 192.0.2.55');
+          error.code = 'EADDRNOTAVAIL';
+          this.emit('error', error);
+        });
+        return this;
+      }
+      return originalListen.call(this, port, '127.0.0.1', ...rest);
+    }
+    if (host === '192.168.1.9') {
+      return originalListen.call(this, port, '127.0.0.1', ...rest);
+    }
+    return originalListen.call(this, port, host, ...rest);
+  };
+  os.networkInterfaces = () => networkState;
+  const receiver = new GenaReceiver({ resolveBindHost: () => '192.0.2.55', log: () => {} });
+  try {
+    const firstPort = await receiver.start(0);
+    assert.ok(firstPort > 0);
+    assert.equal(receiver.bindHost, '192.168.1.9');
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '192.168.1.9']);
+    const firstServer = receiver.server;
+
+    // 同一网络状态下再次 start 复用兜底监听，不重试失效地址。
+    assert.equal(await receiver.start(0), firstPort);
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '192.168.1.9']);
+
+    // 原 IP 重新出现：接口快照变化，清掉历史不可用标记并换回原地址。
+    networkState = {
+      eth0: [{ family: 'IPv4', address: '192.168.1.9', netmask: '255.255.255.0', internal: false }],
+      wlan0: [{ family: 'IPv4', address: '192.0.2.55', netmask: '255.255.255.0', internal: false }],
+    };
+    restored = true;
+    const secondPort = await receiver.start(0);
+    assert.ok(secondPort > 0);
+    assert.equal(receiver.bindHost, '192.0.2.55');
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '192.168.1.9', '192.0.2.55']);
+    assert.equal(firstServer.listening, false);
+    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://192.0.2.55:${secondPort}/`));
+  } finally {
+    http.Server.prototype.listen = originalListen;
+    os.networkInterfaces = originalNetworkInterfaces;
+    await receiver.stop();
   }
 });

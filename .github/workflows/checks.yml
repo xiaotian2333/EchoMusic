@@ -80,3 +80,40 @@ jobs:
       - name: Test echo-ech (Rust)
         working-directory: native/echo-ech
         run: cargo test --lib
+
+  # Linux 主任务已覆盖三套 Rust 单测；这里补充 macOS/Windows 轻量矩阵，
+  # 验证平台专属分支（sysctl ARP、WinSock 邻居表、平台证书校验器）可正确编译与通过。
+  # 不初始化子模块也不安装前端依赖，避免拖慢主检查。
+  rust-tests:
+    name: Rust Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/echo-xiaomi-cast
+            native/echo-ech
+
+      # 各 crate 自带 Cargo.lock，--locked 防止 CI 静默改写依赖版本。
+      - name: Test echo-xiaomi-cast (Rust)
+        working-directory: native/echo-xiaomi-cast
+        run: cargo test --locked --lib
+
+      - name: Test echo-ech (Rust)
+        working-directory: native/echo-ech
+        run: cargo test --locked --lib

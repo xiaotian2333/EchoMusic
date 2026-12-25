@@ -224,6 +224,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "echo-native-log",
+ "libc",
  "md-5",
  "napi",
  "napi-build",

@@ -259,9 +259,11 @@ const transportCode = transformSync(
 function transport() {
   const requests = [];
   const warnings = [];
+  const infos = [];
   let disk;
   let transportError = null;
   let eventReply = () => Response.json({ ok: true, stats: stats(8) });
+  let nextDiagnostics = null;
   const deps = {
     createMarketplaceStatsCache,
     getKvStorage: () => ({
@@ -276,7 +278,9 @@ function transport() {
           typeof detail?.error === 'string' ? detail.error : detail?.error?.message || '',
         );
       },
-      info() {},
+      info: (message, detail) => {
+        infos.push({ message, detail });
+      },
     },
     normalizeMarketplaceStatsApiUrl: () => endpoint,
     normalizePluginId: (id) => id,
@@ -290,10 +294,18 @@ function transport() {
     requestWithEch: async (url, options) => {
       requests.push({ url, options });
       if (transportError) throw transportError;
-      if (url.endsWith('/v1/plugins/events')) return eventReply();
-      return Response.json({
-        plugins: JSON.parse(options.body).plugins.map((p) => ({ ...p, stats: stats() })),
-      });
+      const diagnostics = nextDiagnostics;
+      nextDiagnostics = null;
+      const withDiagnostics = (response) => {
+        if (diagnostics) response.echDiagnostics = diagnostics;
+        return response;
+      };
+      if (url.endsWith('/v1/plugins/events')) return withDiagnostics(eventReply());
+      return withDiagnostics(
+        Response.json({
+          plugins: JSON.parse(options.body).plugins.map((p) => ({ ...p, stats: stats() })),
+        }),
+      );
     },
   };
   const api = new Function(
@@ -304,8 +316,12 @@ function transport() {
     ...api,
     requests,
     warnings,
+    infos,
     reply: (fn) => {
       eventReply = fn;
+    },
+    diagnostics: (value) => {
+      nextDiagnostics = value;
     },
     fail: (error) => {
       transportError = error;
@@ -333,6 +349,54 @@ test('main process sends identities only and event result is reused without anot
   assert.equal((await t.read([plugin], true)).get(key(a)).installCount, 8);
   assert.equal((await t.read([plugin])).get(key(a)).installCount, 8);
   assert.equal(t.requests.length, 2);
+});
+
+test('transport summary records non-200 HTTP responses as connected https instead of failed', async () => {
+  const t = transport();
+  const plugin = { id: a.pluginId, sourceId: a.sourceId };
+  for (const status of [201, 204, 404, 503]) {
+    t.reply(() => new Response(status === 204 ? null : '{"ok":false}', { status }));
+    t.diagnostics({
+      provider: '',
+      plainStatus: status,
+      plainError: '',
+      attempts: 0,
+      lookup: false,
+      cached: false,
+      lookupFailed: false,
+    });
+    await t.report(plugin, 'install');
+  }
+  const summaries = t.infos
+    .filter((item) => item.message === '[PluginMarketplace] statistics transport')
+    .map((item) => item.detail);
+  assert.deepEqual(
+    summaries.map((item) => [item.status, item.https]),
+    [
+      [201, 'ok'],
+      [204, 'ok'],
+      [404, 'ok'],
+      [503, 'ok'],
+    ],
+  );
+
+  // 传输层确实失败（plainStatus=0）时仍记为 failed。
+  t.diagnostics({
+    provider: '',
+    plainStatus: 0,
+    plainError: 'net::ERR_CONNECTION_REFUSED',
+    attempts: 1,
+    lookup: true,
+    cached: false,
+    lookupFailed: false,
+  });
+  t.reply(() => Response.json({ ok: true, stats: stats(8) }));
+  await t.report(plugin, 'install');
+  const last = t.infos
+    .filter((item) => item.message === '[PluginMarketplace] statistics transport')
+    .at(-1).detail;
+  assert.equal(last.https, 'failed');
+  assert.equal(last.httpsError, 'net::ERR_CONNECTION_REFUSED');
 });
 
 test('accepted event with unreadable response is never sent twice', async () => {

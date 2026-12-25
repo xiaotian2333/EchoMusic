@@ -40,8 +40,51 @@ export const createAudioManager = (
     state.lastNonZeroVolume > 0 ? normalizeVolume(state.lastNonZeroVolume) : DEFAULT_PLAYER_VOLUME;
 
   let lastLocalVolumeCommandAt = 0;
+  let pendingRemoteVolume: number | null = null;
+  let pendingRemoteTrackKey = '';
+  let remoteVolumeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** 取消冷却期内排队等待补对齐的远端音量（本地重新调音、切歌/停止、销毁时失效）。 */
+  const cancelPendingRemoteVolume = () => {
+    if (remoteVolumeSyncTimer !== null) {
+      clearTimeout(remoteVolumeSyncTimer);
+      remoteVolumeSyncTimer = null;
+    }
+    pendingRemoteVolume = null;
+    pendingRemoteTrackKey = '';
+  };
+
+  const applyRemoteVolume = (next: number) => {
+    state.volume = engine.syncExternalVolume(next);
+    rememberVolume(next);
+  };
+
+  const scheduleRemoteVolumeFlush = (delayMs: number) => {
+    if (remoteVolumeSyncTimer !== null) clearTimeout(remoteVolumeSyncTimer);
+    const timer = setTimeout(
+      () => {
+        if (remoteVolumeSyncTimer !== timer) return;
+        remoteVolumeSyncTimer = null;
+        const next = pendingRemoteVolume;
+        const trackKey = pendingRemoteTrackKey;
+        pendingRemoteVolume = null;
+        pendingRemoteTrackKey = '';
+        if (next === null) return;
+        // 切歌/停止后旧快照已失效，避免旧远端音量覆盖新曲目状态。
+        if (String(state.currentTrackId ?? '') !== trackKey) return;
+        if (Math.round(next) === Math.round(state.volume)) return;
+        // 冷却已结束，直接对齐，不再走冷却判断，避免补对齐被重复吞掉。
+        applyRemoteVolume(next);
+      },
+      Math.max(0, delayMs),
+    );
+    (timer as unknown as { unref?: () => void }).unref?.();
+    remoteVolumeSyncTimer = timer;
+  };
 
   const setVolume = (value: number) => {
+    // 本地重新调音后之前的远端排队值已过期，避免旧定时器回拉。
+    cancelPendingRemoteVolume();
     lastLocalVolumeCommandAt = Date.now();
     state.volume = engine.setVolume(normalizeVolume(value, state.volume));
     rememberVolume();
@@ -50,13 +93,26 @@ export const createAudioManager = (
   /**
    * 音箱端调节音量后由轮询快照同步到界面：只更新本地状态与引擎镜像，不回发 set-volume IPC（防回声循环）。
    * 用户刚在软件内拖音量时，冷却期内的旧回报不回拉滑块；与当前值一致则视为确认。
+   * 冷却期内若音箱端继续调音，保留最新值，冷却结束后仍不一致则补一次对齐。
    */
   const syncRemoteVolume = (value: number, now = Date.now()): boolean => {
     const next = normalizeVolume(value, state.volume);
-    if (Math.round(next) === Math.round(state.volume)) return true;
-    if (now - lastLocalVolumeCommandAt < REMOTE_VOLUME_SYNC_COOLDOWN_MS) return false;
-    state.volume = engine.syncExternalVolume(next);
-    rememberVolume(next);
+    if (Math.round(next) === Math.round(state.volume)) {
+      // 远端已确认当前本地音量：丢弃冷却期内排队的旧快照，避免到期后被回拉。
+      cancelPendingRemoteVolume();
+      return true;
+    }
+    const elapsed = now - lastLocalVolumeCommandAt;
+    if (elapsed < REMOTE_VOLUME_SYNC_COOLDOWN_MS) {
+      // 多次调节只保留最后一次；到期由定时器补对齐。
+      pendingRemoteVolume = next;
+      pendingRemoteTrackKey = String(state.currentTrackId ?? '');
+      scheduleRemoteVolumeFlush(REMOTE_VOLUME_SYNC_COOLDOWN_MS - elapsed);
+      return false;
+    }
+    // 冷却期已过：立即对齐并作废可能残留的旧排队值。
+    cancelPendingRemoteVolume();
+    applyRemoteVolume(next);
     return true;
   };
 
@@ -135,8 +191,10 @@ export const createAudioManager = (
     const durationMs = Math.max(0, options?.durationMs ?? 1000);
     const respectUserVolume = options?.respectUserVolume ?? false;
     const targetValue = respectUserVolume ? Math.min(target, state.volume) : target;
+    if (!respectUserVolume) cancelPendingRemoteVolume();
     return engine.fadeTo(targetValue, durationMs).then(() => {
       if (!respectUserVolume) {
+        cancelPendingRemoteVolume();
         state.volume = engine.volume;
         rememberVolume();
       }
@@ -232,6 +290,8 @@ export const createAudioManager = (
   return {
     setVolume,
     syncRemoteVolume,
+    cancelPendingRemoteVolume,
+    dispose: cancelPendingRemoteVolume,
     adjustVolume,
     toggleMute,
     setPlaybackRate,

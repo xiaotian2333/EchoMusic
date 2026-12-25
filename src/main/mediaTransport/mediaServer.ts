@@ -342,6 +342,8 @@ export class MediaServer {
   private bindHost: string;
   /** 已触发 EADDRNOTAVAIL 的地址，回退成功后不再反复重试它导致健康监听被重启。 */
   private unavailableBindHost: string | null = null;
+  /** 标记 unavailableBindHost 时的网卡地址快照；网卡变化或旧 IP 恢复后历史标记失效。 */
+  private unavailableNetworkSignature: string | null = null;
   private readonly explicitBindHost: string | undefined;
   private readonly resolveBindHost: (() => string) | undefined;
   private readonly addressProvider: (() => string[]) | undefined;
@@ -387,10 +389,41 @@ export class MediaServer {
     return this.resources.size;
   }
 
-  async start(port = 0): Promise<number> {
-    if (this.stopFlight) await this.stopFlight;
+  private networkSignature(): string {
+    return listIpv4Addresses(this.addressProvider)
+      .map((candidate) => `${candidate.name}:${candidate.address}`)
+      .sort()
+      .join(',');
+  }
+
+  /**
+   * 仅在“同一目标地址 + 同一网卡快照”下沿用历史不可用标记；
+   * 目标地址变化或网卡变化（如 Wi-Fi A→热点 B→Wi-Fi A 重新拿到旧 IP）后允许重新尝试绑定。
+   */
+  private dropStaleUnavailableBindHost(targetHost: string): void {
+    if (!this.unavailableBindHost) return;
+    if (
+      this.unavailableBindHost !== targetHost ||
+      this.unavailableNetworkSignature !== this.networkSignature()
+    ) {
+      this.unavailableBindHost = null;
+      this.unavailableNetworkSignature = null;
+    }
+  }
+
+  start(port = 0): Promise<number> {
+    if (this.stopFlight) return this.stopFlight.then(() => this.start(port));
     if (this.startFlight) return this.startFlight;
+    const flight = this.startNow(port).finally(() => {
+      if (this.startFlight === flight) this.startFlight = null;
+    });
+    this.startFlight = flight;
+    return flight;
+  }
+
+  private async startNow(port: number): Promise<number> {
     const targetHost = this.resolveTargetHost();
+    this.dropStaleUnavailableBindHost(targetHost);
     if (
       this.server &&
       this.boundPort &&
@@ -402,26 +435,22 @@ export class MediaServer {
     if (this.server) await this.closeListener();
 
     this.bindHost = targetHost;
-    this.startFlight = (async () => {
-      try {
-        return await this.listenOnce(port, targetHost);
-      } catch (error) {
-        // 目标 IP 已不在本机（如切热点/换 Wi-Fi 后的旧地址）：按当前网卡重选一次兜底。
-        if ((error as NodeJS.ErrnoException)?.code !== 'EADDRNOTAVAIL') throw error;
-        this.unavailableBindHost = targetHost;
-        const fallbackHost = pickLanIpv4(this.addressProvider);
-        if (!fallbackHost || fallbackHost === targetHost) throw error;
-        this.log(
-          'warn',
-          `[MediaServer] 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），改用当前局域网地址 ${fallbackHost}`,
-        );
-        this.bindHost = fallbackHost;
-        return this.listenOnce(port, fallbackHost);
-      }
-    })().finally(() => {
-      this.startFlight = null;
-    });
-    return this.startFlight;
+    try {
+      return await this.listenOnce(port, targetHost);
+    } catch (error) {
+      // 目标 IP 已不在本机（如切热点/换 Wi-Fi 后的旧地址）：按当前网卡重选一次兜底。
+      if ((error as NodeJS.ErrnoException)?.code !== 'EADDRNOTAVAIL') throw error;
+      this.unavailableBindHost = targetHost;
+      this.unavailableNetworkSignature = this.networkSignature();
+      const fallbackHost = pickLanIpv4(this.addressProvider);
+      if (!fallbackHost || fallbackHost === targetHost) throw error;
+      this.log(
+        'warn',
+        `[MediaServer] 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），改用当前局域网地址 ${fallbackHost}`,
+      );
+      this.bindHost = fallbackHost;
+      return await this.listenOnce(port, fallbackHost);
+    }
   }
 
   private listenOnce(port: number, host: string): Promise<number> {
@@ -507,6 +536,7 @@ export class MediaServer {
       this.tokens.clear();
       this.resources.clear();
       this.unavailableBindHost = null;
+      this.unavailableNetworkSignature = null;
       await this.closeListener();
     })().finally(() => {
       this.stopFlight = null;

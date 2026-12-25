@@ -5,7 +5,12 @@
  * 因此 drivers -> OutputHost 之间不存在运行时循环依赖。
  */
 import type { CommandGate } from '../commandGate';
-import type { OutputCapability, OutputTrackMeta } from '../../../shared/playbackOutput';
+import type {
+  OutputCapability,
+  OutputInitialMedia,
+  OutputTargetEntry,
+  OutputTrackMeta,
+} from '../../../shared/playbackOutput';
 import type { MediaServer } from '../../mediaTransport/mediaServer';
 import type { DlnaBackend, UpnpNativeLike } from '../../mediaTransport/dlnaAdapter';
 import type { XiaomiBackend, XiaomiControlLike } from '../../mediaTransport/xiaomiAdapter';
@@ -265,6 +270,13 @@ export interface SessionProtocolDriver {
   readonly actualFormat: string | null;
   readonly seekCapability: OutputCapability['seek'];
   readonly relayedSupported: boolean;
+  targetEntries(): OutputTargetEntry[];
+  /** 目标不属于本协议驱动时返回 null；属于本驱动时执行连接并返回结果。 */
+  connectTarget(
+    targetId: string,
+    options: { pin?: string; initialMedia?: OutputInitialMedia },
+  ): Promise<{ ok: boolean; error?: string } | null>;
+  pollOnce(): Promise<void>;
   stopTimers(): void;
   stopSession(): Promise<void>;
   onPublished(): void;

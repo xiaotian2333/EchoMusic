@@ -425,6 +425,150 @@ test('native ECH concurrency is capped at 32', async () => {
   await Promise.allSettled(batch);
 });
 
+test('non-POST methods pass through ordinary transport with original method', async () => {
+  for (const method of ['GET', 'PUT', 'DELETE', 'PATCH']) {
+    const t = setup();
+    const response = await t.transport.request(URL_STATS, {
+      method,
+      policy: EchPolicy.Automatic,
+      body: method === 'GET' ? undefined : 'payload',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(t.calls.ordinary.length, 1);
+    assert.equal(t.calls.ordinary[0].method, method);
+    assert.equal(t.calls.lookup.length, 0);
+    assert.equal(t.calls.ech.length, 0);
+  }
+});
+
+test('pre-aborted signal rejects immediately without starting ordinary or native work', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const t = setup();
+  await assert.rejects(
+    t.transport.request(URL_STATS, { policy: EchPolicy.Required, signal: controller.signal }),
+    (error) => error.kind === 'cancelled',
+  );
+  assert.equal(t.calls.ordinary.length, 0);
+  assert.equal(t.calls.lookup.length, 0);
+  assert.equal(t.calls.ech.length, 0);
+});
+
+test('cancelAll cancels in-flight native ECH and ignores a late native success response', async () => {
+  let releaseEch;
+  let echStarted = false;
+  const cancelled = [];
+  const transport = createEchTransport({
+    ordinaryPost: async () => plainFail('timeout'),
+    lookupEch: async () => ({
+      echConfig: Buffer.from('ech-config'),
+      echProvider: 'alidns',
+      fromCache: false,
+    }),
+    echPost: () =>
+      new Promise((resolve) => {
+        echStarted = true;
+        releaseEch = resolve;
+      }),
+    cancelEchPost: (id) => {
+      cancelled.push(id);
+      return true;
+    },
+    resolveProxies: async () => [''],
+    resolveDirectIps: async () => ({ ips: [], failed: false }),
+    isDohOff: () => false,
+    isNativeAvailable: () => true,
+  });
+  const pending = transport.request(URL_STATS, { policy: EchPolicy.Required });
+  while (!echStarted) await new Promise((resolve) => setImmediate(resolve));
+  transport.cancelAll();
+  await assert.rejects(pending, (error) => error.kind === 'cancelled');
+  assert.equal(cancelled.length, 1);
+
+  // 模拟忽略取消、稍后仍返回 200 的原生实现：结果不得再交给调用方，也不得产生未处理拒绝。
+  releaseEch({ status: 200, body: okBody, headers: {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(cancelled.length, 1, 'cancelAll 后原生任务收尾不得重复取消或泄漏并发槽');
+});
+
+test('resolveProxies failure is wrapped with diagnostics and direct IP budget exhaustion skips echPost', async () => {
+  const proxyTransport = createEchTransport({
+    ordinaryPost: async () => plainFail('timeout'),
+    lookupEch: async () => ({
+      echConfig: Buffer.from('ech-config'),
+      echProvider: 'alidns',
+      fromCache: false,
+    }),
+    echPost: async () => ({ status: 200, body: okBody, headers: {} }),
+    cancelEchPost: () => true,
+    resolveProxies: async () => {
+      throw new Error('PAC 代理解析失败');
+    },
+    resolveDirectIps: async () => ({ ips: [], failed: false }),
+    isDohOff: () => false,
+    isNativeAvailable: () => true,
+  });
+  await assert.rejects(
+    proxyTransport.request(URL_STATS, { policy: EchPolicy.Required }),
+    (error) => {
+      assert.equal(error.name, 'EchRequestError');
+      assert.equal(error.kind, 'transport');
+      assert.equal(error.message, 'PAC 代理解析失败');
+      assert.equal(error.diagnostics.provider, 'alidns');
+      return true;
+    },
+  );
+
+  let directSignal;
+  let nativeCalls = 0;
+  const budgetTransport = createEchTransport({
+    ordinaryPost: async () => plainFail('timeout'),
+    lookupEch: async () => ({
+      echConfig: Buffer.from('ech-config'),
+      echProvider: 'alidns',
+      fromCache: false,
+    }),
+    echPost: async () => {
+      nativeCalls += 1;
+      return { status: 200, body: okBody, headers: {} };
+    },
+    cancelEchPost: () => true,
+    resolveProxies: async () => [''],
+    resolveDirectIps: async (_host, options) => {
+      directSignal = options?.signal;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return { ips: ['203.0.113.1'], failed: false };
+    },
+    isDohOff: () => false,
+    isNativeAvailable: () => true,
+  });
+  await assert.rejects(
+    budgetTransport.request(URL_STATS, { policy: EchPolicy.Required, timeoutMs: 50 }),
+    (error) => error.kind === 'timeout',
+  );
+  assert.ok(directSignal, 'resolveDirectIps 应收到请求根 signal');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(nativeCalls, 0, '直连 IP 返回时已超预算不得发起原生 ECH');
+});
+
+test('HTTP 101 is reported as protocol EchRequestError instead of throwing RangeError from Response', async () => {
+  const ordinary101 = setup({
+    ordinary: async () => ({ status: 101, headers: {}, body: Buffer.alloc(0), bytesReceived: 0 }),
+  });
+  await assert.rejects(
+    ordinary101.transport.request(URL_STATS, { policy: EchPolicy.Disabled }),
+    (error) => error.name === 'EchRequestError' && error.kind === 'protocol',
+  );
+
+  const native101 = setup({
+    ech: async () => ({ status: 101, headers: {}, body: Buffer.alloc(0) }),
+  });
+  await assert.rejects(
+    native101.transport.request(URL_STATS, { policy: EchPolicy.Required }),
+    (error) => error.name === 'EchRequestError' && error.kind === 'protocol',
+  );
+});
+
 test('Chromium network error classifier matches Next policy categories', () => {
   assert.equal(classifyElectronNetError('net::ERR_CONNECTION_REFUSED'), 'connection-refused');
   assert.equal(classifyElectronNetError('net::ERR_TIMED_OUT'), 'timeout');

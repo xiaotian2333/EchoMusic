@@ -207,6 +207,11 @@ export class DlnaSessionDriver extends RemoteMediaDriverBase {
     return this.targets.get(targetId);
   }
 
+  override async connectTarget(targetId: string): Promise<{ ok: boolean; error?: string } | null> {
+    const target = this.getTarget(targetId);
+    return target ? this.connect(target) : null;
+  }
+
   async connect(target: DlnaTarget): Promise<{ ok: boolean; error?: string }> {
     const { ctx } = this;
     const native = ctx.deps.native;

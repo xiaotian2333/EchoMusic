@@ -825,6 +825,14 @@ export const usePlayerStore = defineStore(
     const audioManager = createAudioManager(state, engine, refreshCurrentTrack, settingStore, () =>
       outputStore.xiaomiNoFlacLocked ? '320' : null,
     );
+    onScopeDispose(() => audioManager.dispose());
+    // 切歌/停止（currentTrackId 变更或清空）时丢弃冷却期内待补对齐的旧远端音量，
+    // 避免旧定时器把新曲目/停止后的音量回拉。
+    watch(
+      () => state.currentTrackId,
+      () => audioManager.cancelPendingRemoteVolume(),
+      { flush: 'sync' },
+    );
     const configuredProviderPath = () =>
       settingStore.dspProviderEnabled
         ? settingStore.dspProviderPath.trim() || undefined
@@ -2253,6 +2261,7 @@ export const usePlayerStore = defineStore(
     };
 
     const setVolumeSmooth = async (value: number, durationMs?: number) => {
+      audioManager.cancelPendingRemoteVolume();
       await engine.fadeTo(value, durationMs ?? 1000);
       state.volume = engine.volume;
       if (state.volume > 0) state.lastNonZeroVolume = state.volume;

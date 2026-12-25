@@ -167,6 +167,14 @@ export class XiaomiSessionDriver extends RemoteMediaDriverBase {
     return this.targets.get(targetId);
   }
 
+  override async connectTarget(
+    targetId: string,
+    options: { initialMedia?: OutputInitialMedia },
+  ): Promise<{ ok: boolean; error?: string } | null> {
+    const target = this.getTarget(targetId);
+    return target ? this.connect(target, options.initialMedia) : null;
+  }
+
   deliveryLabel(): string {
     if (this.backend) {
       return this.backend.deliveryKind === 'direct' ? '公网直链' : '局域网中转';
