@@ -1,5 +1,13 @@
 import type { Song, SongArtist, SongRelateGood } from '@/models/song';
-import { catalogCompletionId, resolveSongId } from '../../shared/historyStats';
+import {
+  catalogCompletionId,
+  historyGroupKey,
+  positiveDecimalText,
+  resolveSongId,
+} from '../../shared/historyStats';
+
+// 分组键实现已下沉到 shared/historyStats（与 Next Rust 端共用同一契约），此处保留原导出路径兼容既有引用。
+export { historyGroupKey };
 
 /**
  * 云端播放历史 / 听歌排行与本机历史合并相关的纯函数。
@@ -481,34 +489,10 @@ export interface MergedHistoryEntry {
   hasCloud: boolean;
 }
 
-/** 十进制正整数字符串规范化（支持超出 2^53 的 uint64，非法/0 返回 ''） */
-const decimalIdText = (value: unknown): string => {
-  const text = String(value ?? '').trim();
-  if (!/^\d+$/.test(text)) return '';
-  return text.replace(/^0+/, '');
-};
-
 const toSafePositiveInt = (value: string): number => {
   if (!value) return 0;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
-};
-
-/**
- * 合并分组键（对齐 Next HistoryRecentSource::groupKey）：
- * 优先 `catalog:<公开曲库 MixSongID>`（显式版本号，排除私有插件源与本地文件），
- * 不同版本绝不因 hash 相同而合并；无目录版本号时依次按 `audio:<hash>`、`file:<path>`、`identity:<id>` 兜底。
- */
-export const historyGroupKey = (song: Song, fallbackId = '', catalogOverride?: string): string => {
-  const catalog = catalogOverride !== undefined ? catalogOverride : catalogCompletionId(song);
-  if (catalog) return `catalog:${catalog}`;
-  const hash = readText(song.hash).trim().toLowerCase();
-  if (hash) return `audio:${hash}`;
-  const raw = song as Song & { local_path?: string; localPath?: string };
-  const path = readText(raw.local_path ?? raw.localPath);
-  if (path) return `file:${path}`;
-  const id = readText(song.id);
-  return `identity:${id || fallbackId || resolveSongId(song)}`;
 };
 
 /**
@@ -559,7 +543,7 @@ export const mergeRecentHistory = (
   for (const record of cloudRecords) {
     // 云端记录键即 mxid（对齐 Next it.key().toULongLong() 作为目录归组号），
     // 非数字 key 不触发 catalog 归组，与本地目录组保持同一判定口径。
-    const cloudCatalog = decimalIdText(record.id);
+    const cloudCatalog = positiveDecimalText(record.id);
     const group = historyGroupKey(record.song, `cloud:${record.id}`, cloudCatalog);
     const cloudSongId = toSafePositiveInt(cloudCatalog);
     const found = groups.get(group);
