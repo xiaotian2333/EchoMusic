@@ -50,11 +50,21 @@ function localIpv4Addresses(): string[] {
  * EADDRNOTAVAIL 兜底：优先采用最新解析出的不同地址（由 resolveBindHost 提供）；
  * 否则与 MediaServer 同一策略复用 pickLanIpv4（私网段过滤 + 物理网卡优先），
  * 不再回退任意 VPN/虚拟网卡或 0.0.0.0 通配监听。pickLanIpv4 无可用局域网地址时返回
- * 127.0.0.1，若与 targetHost 相同则由调用方抛原始错误。
+ * 127.0.0.1，若与 targetHost 相同则由调用方抛原始错误；若为不同回环地址，startNow
+ * 会以 GENA_LOOPBACK_FALLBACK 拒绝绑定，避免设备无法回调导致事件静默丢失。
  */
 function resolveFallbackBindHost(targetHost: string, freshResolvedHost: string): string {
   if (freshResolvedHost && freshResolvedHost !== targetHost) return freshResolvedHost;
   return pickLanIpv4();
+}
+
+/** 判断兜底地址是否为回环地址（局域网设备无法回调回环监听）。 */
+function isLoopbackBindHost(host: string): boolean {
+  const normalized = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1');
+  return normalized === 'localhost' || normalized === '::1' || normalized.startsWith('127.');
 }
 interface SubscriptionGrant {
   sid: string;
@@ -216,6 +226,20 @@ export class GenaReceiver {
       }
       const fallbackHost = resolveFallbackBindHost(targetHost, freshHost);
       if (!fallbackHost || fallbackHost === targetHost) throw error;
+      if (isLoopbackBindHost(fallbackHost)) {
+        // 回环地址对局域网设备不可达：不能让 start() 假装成功导致事件订阅静默丢失，
+        // 抛明确错误让上层禁用 GENA 并回退轮询；同时不产生回环监听占用。
+        this.options.log?.(
+          'warn',
+          `GENA 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），且无可用局域网地址，拒绝回退到回环地址 ${fallbackHost}`,
+        );
+        const fallbackError = new Error(
+          `GENA 无可用局域网监听地址（${targetHost} 已不可用，回退地址 ${fallbackHost} 为回环地址，设备无法回调）`,
+        ) as NodeJS.ErrnoException & { cause?: unknown };
+        fallbackError.code = 'GENA_LOOPBACK_FALLBACK';
+        fallbackError.cause = error;
+        throw fallbackError;
+      }
       this.options.log?.(
         'warn',
         `GENA 绑定地址 ${targetHost} 已不可用（EADDRNOTAVAIL），改用 ${fallbackHost}`,

@@ -345,16 +345,19 @@ test('GENA receiver rebinds callback host when resolveBindHost changes after a n
   assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${receiver.port}/`));
 });
 
-test('GENA receiver retries with a fresh resolved address when the previous one raises EADDRNOTAVAIL', async (t) => {
+test('GENA receiver rejects loopback fallback when resolved address becomes 127.0.0.1 after EADDRNOTAVAIL', async (t) => {
   let currentHost = '192.0.2.55';
+  const attemptedHosts = [];
+  const logs = [];
   const receiver = new GenaReceiver({
     resolveBindHost: () => currentHost,
-    log: () => {},
+    log: (level, message) => logs.push([level, message]),
   });
   t.after(() => receiver.stop());
   // 模拟旧网卡地址监听阶段失效：报错的同时当前可用地址已变为 127.0.0.1。
   const originalListen = http.Server.prototype.listen;
   http.Server.prototype.listen = function (port, host, ...rest) {
+    attemptedHosts.push(host);
     if (host === '192.0.2.55') {
       currentHost = '127.0.0.1';
       process.nextTick(() => {
@@ -367,15 +370,24 @@ test('GENA receiver retries with a fresh resolved address when the previous one 
     return originalListen.call(this, port, host, ...rest);
   };
   try {
-    const port = await receiver.start(0);
-    assert.ok(port > 0);
-    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+    await assert.rejects(receiver.start(0), (error) => {
+      assert.equal(error.code, 'GENA_LOOPBACK_FALLBACK');
+      assert.equal(error.cause?.code, 'EADDRNOTAVAIL');
+      return true;
+    });
+    assert.deepEqual(attemptedHosts, ['192.0.2.55'], '不得尝试监听回环兜底地址');
+    assert.equal(receiver.port, 0);
+    assert.equal(receiver.server, null);
+    assert.equal(receiver.bindHost, '192.0.2.55', '失败后不得把回环地址视为已绑定主机');
+    assert.ok(
+      logs.some(([level, message]) => level === 'warn' && message.includes('拒绝回退到回环地址')),
+    );
   } finally {
     http.Server.prototype.listen = originalListen;
   }
 });
 
-test('GENA receiver EADDRNOTAVAIL fallback uses a different local address when resolveBindHost repeats', async () => {
+test('GENA receiver refuses loopback fallback when resolveBindHost repeats after EADDRNOTAVAIL', async () => {
   const originalListen = http.Server.prototype.listen;
   const originalNetworkInterfaces = os.networkInterfaces;
   const attemptedHosts = [];
@@ -394,13 +406,20 @@ test('GENA receiver EADDRNOTAVAIL fallback uses a different local address when r
   os.networkInterfaces = () => ({
     lo: [{ family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true }],
   });
-  const receiver = new GenaReceiver({ resolveBindHost: () => '192.0.2.55', log: () => {} });
+  const logs = [];
+  const receiver = new GenaReceiver({
+    resolveBindHost: () => '192.0.2.55',
+    log: (level, message) => logs.push([level, message]),
+  });
   try {
-    const port = await receiver.start(0);
-    assert.ok(port > 0);
-    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1']);
-    assert.equal(receiver.bindHost, '127.0.0.1');
-    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+    await assert.rejects(receiver.start(0), { code: 'GENA_LOOPBACK_FALLBACK' });
+    assert.deepEqual(attemptedHosts, ['192.0.2.55'], '无局域网候选时不得监听 127.0.0.1');
+    assert.equal(receiver.port, 0);
+    assert.equal(receiver.server, null);
+    assert.equal(receiver.bindHost, '192.0.2.55');
+    assert.ok(
+      logs.some(([level, message]) => level === 'warn' && message.includes('拒绝回退到回环地址')),
+    );
   } finally {
     http.Server.prototype.listen = originalListen;
     os.networkInterfaces = originalNetworkInterfaces;
@@ -408,7 +427,7 @@ test('GENA receiver EADDRNOTAVAIL fallback uses a different local address when r
   }
 });
 
-test('GENA receiver EADDRNOTAVAIL fallback uses loopback instead of wildcard when no LAN IPv4 exists', async () => {
+test('GENA receiver rejects loopback fallback instead of wildcard when no LAN IPv4 exists', async () => {
   const originalListen = http.Server.prototype.listen;
   const originalNetworkInterfaces = os.networkInterfaces;
   const attemptedHosts = [];
@@ -427,12 +446,15 @@ test('GENA receiver EADDRNOTAVAIL fallback uses loopback instead of wildcard whe
   os.networkInterfaces = () => ({});
   const receiver = new GenaReceiver({ resolveBindHost: () => '192.0.2.55', log: () => {} });
   try {
-    const port = await receiver.start(0);
-    assert.ok(port > 0);
-    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1']);
-    assert.equal(receiver.bindHost, '127.0.0.1');
-    assert.equal(receiver.server.address().address, '127.0.0.1');
-    assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+    await assert.rejects(receiver.start(0), { code: 'GENA_LOOPBACK_FALLBACK' });
+    assert.deepEqual(
+      attemptedHosts,
+      ['192.0.2.55'],
+      '无局域网 IPv4 时既不监听回环地址也不通配监听 0.0.0.0',
+    );
+    assert.equal(receiver.port, 0);
+    assert.equal(receiver.server, null);
+    assert.equal(receiver.bindHost, '192.0.2.55');
   } finally {
     http.Server.prototype.listen = originalListen;
     os.networkInterfaces = originalNetworkInterfaces;

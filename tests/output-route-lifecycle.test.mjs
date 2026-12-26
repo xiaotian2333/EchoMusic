@@ -105,8 +105,9 @@ function harness(extra = {}) {
     localNetworkIdentity: () => ({ addresses: [], macs: [] }),
     emitOutput: (event) => events.push(event),
     emitPlayer: (event, ...args) => events.push({ type: event, args }),
-    schedule: () => {
+    schedule: (callback) => {
       const timer = {
+        callback,
         canceled: false,
         cancel() {
           this.canceled = true;
@@ -593,6 +594,46 @@ test('GENA host retires temporary authorization after a failed subscription', as
   assert.equal(box.armed.size, 0);
   assert.equal(box.tracked.size, 0);
   assert.equal(box.timers.length, 1);
+  await box.host.shutdown();
+});
+
+test('GENA loopback fallback disables event subscription and falls back to polling', async () => {
+  const logs = [];
+  let startCalls = 0;
+  let subscribeCalls = 0;
+  const box = genaHarness({
+    gena: {
+      start: async () => {
+        startCalls += 1;
+        const error = new Error('GENA 无可用局域网监听地址，拒绝回退到回环地址');
+        error.code = 'GENA_LOOPBACK_FALLBACK';
+        throw error;
+      },
+    },
+    subscribe: async () => {
+      subscribeCalls += 1;
+      return { sid: 'uuid:unexpected', timeoutSec: 300 };
+    },
+    log: (level, message) => logs.push([level, message]),
+  });
+  assert.equal((await box.host.connect('dlna')).ok, true);
+  assert.equal(startCalls, 1);
+  assert.equal(subscribeCalls, 0, 'GENA 回环兜底不可用时不得继续订阅事件');
+  assert.equal(box.tokens.length, 0);
+  assert.equal(box.armed.size, 0);
+  assert.equal(box.tracked.size, 0);
+  assert.equal(box.timers.length, 1, 'GENA 不可用后应挂起轮询定时器');
+  assert.ok(
+    logs.some(([level, message]) => level === 'warn' && message.includes('GENA 不可用，改为轮询')),
+  );
+  box.timers[0].callback();
+  await tick();
+  assert.ok(
+    box.calls.some(
+      (call) => Array.isArray(call) && call[0] === 'action' && call[1] === 'GetTransportInfo',
+    ),
+    '轮询定时器触发后应通过 GetTransportInfo 查询设备状态',
+  );
   await box.host.shutdown();
 });
 
