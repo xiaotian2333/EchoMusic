@@ -79,6 +79,7 @@ function harness() {
             playingDisplay: 'both',
             pausedDisplay: 'both',
             showTranslation: false,
+            singleLine: false,
             wordByWord: false,
             fontSize: 14,
           },
@@ -304,6 +305,52 @@ test('重复句按时间与索引区分，跨歌曲不复用同文歌词', () =>
   assert.notEqual(h.state.lyricRows.value[0].key, key);
 });
 
+test('单行模式只显示当前主行，禁止翻译、音译、下一句预览与歌手副行且不破坏翻译偏好', () => {
+  const h = harness();
+  const lines = sampleLines().map((item, index) => ({
+    ...item,
+    translated: `译文${index + 1}`,
+    romanized: `音译${index + 1}`,
+  }));
+  setLyrics(h, lines, 0);
+  h.state.settings.value.showTranslation = true;
+  h.state.lyric.value.wantRomanization = true;
+
+  // 未开单行：有翻译时显示翻译副行。
+  assert.equal(h.state.lyricRows.value.length, 1);
+  assert.equal(h.state.lyricRows.value[0].translation, '译文1');
+
+  h.state.settings.value.singleLine = true;
+  assert.equal(h.state.lyricRows.value.length, 1, '单行模式只保留一个节点');
+  assert.equal(h.state.lyricRows.value[0].text, '第一句');
+  assert.equal(h.state.lyricRows.value[0].translation, '');
+  assert.equal(h.state.lyricRows.value[0].preview, false);
+  assert.equal(h.state.secondary.value, '', '副行文本为空，宽度缓存随之清零');
+
+  // 没有翻译时音译同样被禁止。
+  h.state.line.value = { ...lines[0], translated: undefined };
+  assert.equal(h.state.secondary.value, '', '单行模式下不显示音译');
+  assert.equal(h.state.lyricRows.value.length, 1);
+
+  // 关闭翻译与音译后，下一句预览和歌手信息也不能在单行模式出现。
+  h.state.settings.value.showTranslation = false;
+  h.state.lyric.value.wantRomanization = false;
+  h.state.line.value = lines[0];
+  assert.equal(h.state.lyricRows.value.length, 1, '下一句预览在单行模式下隐藏');
+  h.state.line.value = lines[2];
+  h.state.nextLine.value = null;
+  assert.equal(h.state.lyricRows.value.length, 1, '末句歌手信息在单行模式下隐藏');
+  h.state.line.value = null;
+  assert.equal(h.state.lyricRows.value.length, 1, '无当前行时兜底主行仍只有一行');
+
+  // 关闭单行后恢复原翻译偏好并重新显示副行。
+  h.state.line.value = lines[0];
+  h.state.settings.value.showTranslation = true;
+  h.state.settings.value.singleLine = false;
+  assert.equal(h.state.lyricRows.value.length, 1);
+  assert.equal(h.state.lyricRows.value[0].translation, '译文1', '关闭单行后恢复原翻译开关');
+});
+
 test('歌手信息不附着在当前句，低任务栏只渲染当前歌词', () => {
   const h = harness();
   const lines = sampleLines();
@@ -355,6 +402,16 @@ test('最后一句复用上移、没有新节点进入时，离开收尾也能�
   await flush();
   assert.equal(h.state.rolling, false);
   assert.equal(h.state.width.value, 220);
+});
+
+test('单行模式主行字号按整条任务栏高度计算，不受两行高度公式压制', () => {
+  const template = descriptor.template.content;
+  const css = descriptor.styles.map((style) => style.content).join('\n');
+  assert.ok(template.includes("'single-line': settings.singleLine"), '歌词容器绑定单行模式类名');
+  assert.match(
+    css,
+    /\.copy\.single-line \.primary\s*\{\s*font-size:\s*min\(var\(--font-size\),\s*max\(11px,\s*calc\(100vh - 16px\)\)\);/,
+  );
 });
 
 test('移位动画与进出动画同速，且减少动态效果时关闭移位', () => {

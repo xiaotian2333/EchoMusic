@@ -6,6 +6,9 @@ export type TaskbarPlayingDisplay = 'cover' | 'lyrics' | 'both';
 /** 暂停中显示什么：只要封面、只要「歌名·歌手」、封面与歌名并排。 */
 export type TaskbarPausedDisplay = 'cover' | 'name' | 'both';
 
+/** 单行模式字号上限（DIP）；两行模式仍由设置滑杆限制在 22，渲染层再按高度自适应。 */
+export const MAX_TASKBAR_LYRIC_FONT_SIZE = 48;
+
 export interface TaskbarLyricSettings {
   position: 'auto' | 'left' | 'middle' | 'right';
   maxWidth: number;
@@ -14,6 +17,7 @@ export interface TaskbarLyricSettings {
   playingDisplay: TaskbarPlayingDisplay;
   pausedDisplay: TaskbarPausedDisplay;
   showTranslation: boolean;
+  singleLine: boolean;
   wordByWord: boolean;
 }
 
@@ -25,6 +29,7 @@ export const DEFAULT_TASKBAR_LYRIC_SETTINGS: TaskbarLyricSettings = {
   playingDisplay: 'both',
   pausedDisplay: 'both',
   showTranslation: true,
+  singleLine: false,
   wordByWord: true,
 };
 
@@ -80,7 +85,7 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
       ? value.position!
       : defaults.position,
     maxWidth: number(value.maxWidth, defaults.maxWidth, 160, 800),
-    fontSize: number(value.fontSize, defaults.fontSize, 11, 22),
+    fontSize: number(value.fontSize, defaults.fontSize, 11, MAX_TASKBAR_LYRIC_FONT_SIZE),
     fontFamily:
       typeof value.fontFamily === 'string' && value.fontFamily.trim()
         ? value.fontFamily.trim()
@@ -97,6 +102,7 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
         : defaults.pausedDisplay,
     showTranslation:
       typeof value.showTranslation === 'boolean' ? value.showTranslation : defaults.showTranslation,
+    singleLine: typeof value.singleLine === 'boolean' ? value.singleLine : defaults.singleLine,
     wordByWord: typeof value.wordByWord === 'boolean' ? value.wordByWord : defaults.wordByWord,
   };
   return normalized;

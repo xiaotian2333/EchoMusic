@@ -74,6 +74,8 @@ const primary = computed(
 );
 const secondaryContent = computed(() => {
   if (error.value) return { text: '', kind: 'metadata' } as const;
+  // 单行模式只保留主行：副行置空同时让副行宽度缓存归零，不改动已保存的翻译偏好。
+  if (settings.value.singleLine) return { text: '', kind: 'metadata' } as const;
   if (line.value) {
     if (settings.value.showTranslation && line.value.translated)
       return { text: line.value.translated, kind: 'translation' } as const;
@@ -537,7 +539,7 @@ onUnmounted(() => {
         <div class="details" :class="{ 'has-progress': playback && duration }">
           <div
             class="copy"
-            :class="{ collapsed: !lyricsActive }"
+            :class="{ collapsed: !lyricsActive, 'single-line': settings.singleLine }"
             :aria-hidden="expanded || !lyricsActive"
           >
             <!-- 所有行共用歌词区裁切：下一句复用移位，翻译随所属主行整块切出。
@@ -868,6 +870,10 @@ body,
 .primary {
   font-size: min(var(--font-size), max(11px, calc((100vh - 10px) / 2.3)));
   font-weight: 400;
+}
+/* 单行模式按整条任务栏高度放字：扣除内容区上下留白即可撑满，不再受两行公式压制。 */
+.copy.single-line .primary {
+  font-size: min(var(--font-size), max(11px, calc(100vh - 16px)));
 }
 .secondary {
   font-size: calc(min(var(--font-size), max(11px, calc((100vh - 10px) / 2.3))) * 0.82);

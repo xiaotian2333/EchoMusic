@@ -407,8 +407,16 @@ test('settings persist, clamp malformed inputs, and all mutations reject foreign
     { maxWidth: Infinity, fontSize: 999, playingDisplay: 'cover' },
   );
   assert.equal(s.settings.maxWidth, 400);
-  assert.equal(s.settings.fontSize, 22);
+  assert.equal(s.settings.fontSize, shared.MAX_TASKBAR_LYRIC_FONT_SIZE);
+  assert.equal(set({ sender: { id: 1 } }, { fontSize: 36 }).settings.fontSize, 36);
   assert.equal(f.settings.taskbarLyric.playingDisplay, 'cover');
+  assert.equal(s.settings.singleLine, false);
+  const single = set({ sender: { id: 1 } }, { singleLine: true });
+  assert.equal(single.settings.singleLine, true);
+  assert.equal(f.settings.taskbarLyric.singleLine, true);
+  const invalidSingle = set({ sender: { id: 1 } }, { singleLine: 'yes' });
+  assert.equal(invalidSingle.settings.singleLine, false, '非布尔单行开关回退默认值');
+  assert.equal(shared.normalizeTaskbarLyricSettings({}).singleLine, false, '单行模式默认关闭');
   assert.throws(
     () => f.handlers.get('taskbar-player:set-enabled')({ sender: { id: 1 } }, 'yes'),
     /state/,

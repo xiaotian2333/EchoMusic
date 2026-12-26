@@ -171,6 +171,7 @@ function mountView(hookState) {
             playingDisplay: 'both',
             pausedDisplay: 'both',
             showTranslation: false,
+            singleLine: false,
             wordByWord: false,
             fontSize: 14,
           },
