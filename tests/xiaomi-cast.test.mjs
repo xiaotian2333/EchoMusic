@@ -725,7 +725,7 @@ test('曲末位置回绕只触发一次 EOF 并先下发 stopFast；用户主动
   assert.equal(ended.length, 1);
 });
 
-test('扫码轮询的过期、取消与真实失败状态区分，并透传 qrTips', async (t) => {
+test('扫码轮询的过期、取消与真实失败状态区分，扫码结果不再透传已废弃的 qrTips', async (t) => {
   const { store } = makeMemoryStore(true);
   let nextPoll = { state: 'waiting', message: '等待扫码' };
   const native = {
@@ -745,7 +745,11 @@ test('扫码轮询的过期、取消与真实失败状态区分，并透传 qrTi
   const runtime = new XiaomiRuntime({ native, store });
   const started = await runtime.startQrLogin();
   assert.equal(started.ok, true, started.error);
-  assert.equal(started.qrTips, '官方扫码提示');
+  assert.equal(
+    Object.hasOwn(started, 'qrTips'),
+    false,
+    '扫码结果不再携带已废弃的 qrTips，界面展示由渲染层自行提供米家 App 扫码提示',
+  );
   assert.ok(started.qrDataUrl?.startsWith('data:image/png;base64,') || started.qrDataUrl);
 
   nextPoll = { state: 'expired', message: '二维码已过期' };

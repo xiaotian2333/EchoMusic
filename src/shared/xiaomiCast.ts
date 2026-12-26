@@ -35,7 +35,6 @@ export interface XiaomiQrStartResult {
   sessionId?: string;
   qrDataUrl?: string;
   qrImageUrl?: string;
-  qrTips?: string;
   error?: string;
 }
 

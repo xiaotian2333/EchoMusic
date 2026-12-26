@@ -43,7 +43,6 @@ export interface XiaomiNativeAddon extends NativeLogCapableAddon {
     sessionId: string;
     qrImageUrl: string;
     loginUrl: string;
-    qrTips?: string;
   }>;
   pollQrLogin(
     sessionId: string,
@@ -283,7 +282,6 @@ export class XiaomiRuntime implements XiaomiControlLike {
         sessionId: started.sessionId,
         qrDataUrl: qrDataUrl ?? safeHttpUrl(started.qrImageUrl),
         qrImageUrl: safeHttpUrl(started.qrImageUrl),
-        qrTips: started.qrTips,
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

@@ -182,7 +182,10 @@ const flush = async () => {
   }
 };
 
-const withMountedAccount = async ({ initialAuth = null, statusAuth }, check) => {
+const withMountedAccount = async (
+  { initialAuth = null, statusAuth, bridge: bridgeOverrides = {} },
+  check,
+) => {
   const calls = { status: 0, start: 0, cancel: [] };
   const bridge = {
     xiaomiAuthStatus: async () => {
@@ -199,6 +202,7 @@ const withMountedAccount = async ({ initialAuth = null, statusAuth }, check) => 
     xiaomiQrCancel: async (sessionId) => {
       calls.cancel.push(sessionId);
     },
+    ...bridgeOverrides,
   };
   const previousWindow = globalThis.window;
   globalThis.window = { electron: { output: bridge } };
@@ -208,12 +212,18 @@ const withMountedAccount = async ({ initialAuth = null, statusAuth }, check) => 
   try {
     app.mount(root);
     await flush();
-    await check(calls);
+    await check(calls, root);
   } finally {
     app.unmount();
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;
   }
+};
+
+const collectText = (node) => {
+  if (!node) return '';
+  const own = node.text || '';
+  return `${own}${(node.children ?? []).map(collectText).join('')}`;
 };
 
 test('XiaomiCastAccount 挂载时仅在可用且未登录状态启动二维码', async () => {
@@ -254,6 +264,34 @@ test('XiaomiCastAccount 挂载时仅在可用且未登录状态启动二维码',
     (calls) => {
       assert.equal(calls.status, 1);
       assert.equal(calls.start, 1, '可用且未登录时应启动二维码');
+    },
+  );
+});
+
+test('XiaomiCastAccount 等待扫码时展示真实的米家 App 扫码提示文案', async () => {
+  let pollCount = 0;
+  await withMountedAccount(
+    {
+      initialAuth: null,
+      statusAuth: makeAuth({ available: true, loggedIn: false }),
+      bridge: {
+        xiaomiQrStart: async () => ({
+          ok: true,
+          sessionId: 'qr-tip',
+          qrDataUrl: 'data:image/png;base64,AAA',
+        }),
+        xiaomiQrPoll: () => {
+          pollCount += 1;
+          return new Promise(() => {});
+        },
+      },
+    },
+    (calls, root) => {
+      assert.equal(calls.status, 1);
+      assert.equal(pollCount, 1, '进入等待扫码后应开始长轮询');
+      const text = collectText(root);
+      assert.match(text, /可使用米家 App 扫码，或小米手机进入「设置 › 小米账号」扫码/);
+      assert.doesNotMatch(text, /官方扫码提示/);
     },
   );
 });
