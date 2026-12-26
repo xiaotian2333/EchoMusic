@@ -143,6 +143,40 @@ test('ui.navigation 开放 song-comments 并维持白名单、参数与可用性
   );
 });
 
+test('ui.navigation 在守卫中止或重定向未落到目标路由时拒绝为 Unavailable，不返回伪成功快照', async () => {
+  const router = createHostRouter();
+  router.beforeEach((to) => {
+    if (to.name === 'settings') return false;
+    if (to.name === 'ranking') return { name: 'home' };
+    return true;
+  });
+  await router.push('/main/detail/123?type=music');
+  await router.isReady();
+
+  const nav = createPluginNavigationApi(router);
+
+  // 守卫返回 false 中止跳转：router.push 会 resolve NavigationFailure 而不抛错。
+  await assert.rejects(nav.navigate({ name: 'settings' }), (error) => error.code === 'Unavailable');
+  assert.equal(router.currentRoute.value.name, 'song-detail', '守卫中止后仍停留在原路由');
+
+  // replace 模式同样检查 NavigationFailure 返回值。
+  await assert.rejects(
+    nav.navigate({ name: 'settings', replace: true }),
+    (error) => error.code === 'Unavailable',
+  );
+  assert.equal(router.currentRoute.value.name, 'song-detail');
+
+  // 守卫重定向到其他路由：即使已离开原页面，也不能把请求参数包装成目标页成功快照。
+  await assert.rejects(nav.navigate({ name: 'ranking' }), (error) => error.code === 'Unavailable');
+  assert.equal(router.currentRoute.value.name, 'home');
+
+  // 未被拦截的正常跳转仍返回真实落地快照。
+  const ok = await nav.navigate({ name: 'song-comments', resourceId: '321' });
+  assert.equal(ok.name, 'song-comments');
+  assert.equal(ok.resourceId, '321');
+  assert.equal(router.currentRoute.value.name, 'song-comments');
+});
+
 test('真实路由表注册 /main/comments/:id 为 song-comments 并复用 SongDetail 页面', () => {
   const routerSource = readFileSync(
     new URL('../src/renderer/router/index.ts', import.meta.url),

@@ -133,23 +133,29 @@ export const createPluginNavigationApi = (router: Router, isActive?: () => boole
       location = { name, query: cleanQuery };
     }
 
+    let failure: unknown;
     try {
-      if (replace) await router.replace(location);
-      else await router.push(location);
+      failure = replace ? await router.replace(location) : await router.push(location);
     } catch (error) {
       const code = (error as { code?: string })?.code;
       if (code === 'InvalidArgument' || code === 'Unavailable' || code === 'NotActive') throw error;
       return reject('Unavailable', 'Host page or resource is unavailable');
     }
 
+    // vue-router 守卫中止或重定向时 push/replace 会 resolve 一个 NavigationFailure 而非抛错：
+    // 必须检查返回值与当前路由，未真正落到目标路由时拒绝，不能返回伪成功快照。
     const current = router.currentRoute.value;
     const landed = Boolean(current && String(current.name ?? '') === name);
-    const paramsId = landed ? current?.params?.id : undefined;
+    if (failure || !landed) {
+      reject('Unavailable', 'Host navigation was cancelled or redirected');
+    }
+
+    const paramsId = current?.params?.id;
     const currentResource = Array.isArray(paramsId) ? paramsId[0] : paramsId;
     const back = typeof window !== 'undefined' ? window.history?.state?.back : null;
     const forward = typeof window !== 'undefined' ? window.history?.state?.forward : null;
     return {
-      name: landed ? String(current?.name) : name,
+      name: String(current?.name ?? name),
       resourceId:
         currentResource !== undefined && currentResource !== null
           ? String(currentResource)

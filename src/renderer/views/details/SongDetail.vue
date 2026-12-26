@@ -77,10 +77,11 @@ const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
 const userStore = useUserStore();
 const id = route.params.id as string;
-// song-comments 为独立评论路由（对齐 Next song-comments）：query.type 省略时默认按单曲处理。
+// SongDetail 只服务 song-detail 与 song-comments 两个单曲路由：query.type 省略或为空串时默认按单曲处理，
+// 避免空串绕过兜底值、或让 song-detail 不带 type 时误走专辑评论分支（与插件导航文档契约一致）。
 const isCommentsRoute = route.name === 'song-comments';
-const type = (route.query.type || (isCommentsRoute ? 'music' : '')) as
-  'music' | 'playlist' | 'album';
+const queryType = Array.isArray(route.query.type) ? route.query.type[0] : route.query.type;
+const type = (queryType || 'music') as 'music' | 'playlist' | 'album';
 
 const detailSong = ref<Song | null>(null);
 const showPlaylistDialog = ref(false);
@@ -2040,7 +2041,7 @@ watch(total, (value) => {
           </div>
           <CommentComposer
             class="comment-composer-bottom"
-            :resource="{ type: type ?? 'music', id: String(id), name: resourceTitle }"
+            :resource="{ type, id: String(id), name: resourceTitle }"
             @sent="fetchComments(true)"
           />
         </template>

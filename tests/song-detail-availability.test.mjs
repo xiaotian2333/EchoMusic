@@ -87,14 +87,14 @@ const shareUtils = evaluate(read('src/renderer/utils/share.ts'), {
 const hash = 'A'.repeat(32);
 const songRecord = { base: { album_audio_id: 123, songname: '真实歌曲' }, hash };
 
-function fixture(t, query = {}, id = '123') {
+function fixture(t, query = {}, id = '123', routeName = 'song-detail') {
   const scope = vue.effectScope();
   const unmounts = [];
   t.after(() => {
     unmounts.forEach((fn) => fn());
     scope.stop();
   });
-  const route = { params: { id }, query: { type: 'music', hash, ...query } };
+  const route = { name: routeName, params: { id }, query: { type: 'music', hash, ...query } };
   const api = {
     getSongPrivilegeLite: async () => ({ status: 1, data: [{}] }),
     getSongMetadata: async () => ({ status: 1, data: [] }),
@@ -345,6 +345,23 @@ test('unmount prevents an old response from replacing the unavailable state', as
   await pending;
   assert.equal(f.view.detailSong.value, null);
   assert.equal(ranking.mock.callCount(), 0);
+});
+
+test('song-detail 与 song-comments 省略或传空 query.type 时默认按单曲 music 处理', async (t) => {
+  for (const routeName of ['song-detail', 'song-comments']) {
+    for (const override of [{ type: '' }, { type: undefined }]) {
+      const f = fixture(t, override, '123', routeName);
+      assert.equal(f.view.type, 'music');
+      assert.equal(f.view.isMusicType.value, true);
+      f.commentCalls.length = 0;
+      await f.view.fetchComments(true);
+      assert.ok(
+        f.commentCalls.some(([kind]) => kind === 'main'),
+        `${routeName} 默认 type 应拉取音乐评论列表而非专辑评论`,
+      );
+      assert.ok(!f.commentCalls.some(([kind]) => kind === 'album' || kind === 'playlist'));
+    }
+  }
 });
 
 test('album and playlist comment routes retain their existing header', async (t) => {
