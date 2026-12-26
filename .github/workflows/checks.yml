@@ -1,3 +1,5 @@
+# 【硬性约束】本流程（checks.yml）永远只进行 JS/TS 测试，绝不执行任何 Rust 相关测试。
+# 禁止以「需要测试 Rust」为由在本流程新增任何 Rust 相关 job、步骤或调用（包括但不限于 cargo、rustup）。
 name: Lint, Typecheck & Tests
 
 # PR 与主分支推送时只执行 JS/TS 代码检查与单元测试；
