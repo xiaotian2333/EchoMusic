@@ -24,7 +24,6 @@ const qrSessionId = ref('');
 const qrImage = ref('');
 const qrState = ref<'idle' | 'waiting' | 'expired' | 'failed'>('idle');
 const qrMessage = ref('正在获取二维码...');
-const qrTips = ref('');
 const authBusy = ref(false);
 const passUserId = ref('');
 const passToken = ref('');
@@ -36,9 +35,7 @@ let disposed = false;
 const api = () => window.electron?.output;
 const isSettings = computed(() => props.variant === 'settings');
 
-const scanHint = computed(
-  () => qrTips.value || '米家 App 扫码，或小米手机进入「设置 › 小米账号」扫码',
-);
+const scanHint = '可使用米家 App 扫码，或小米手机进入「设置 › 小米账号」扫码';
 
 const statusLine = computed(() => {
   if (formError.value) return formError.value;
@@ -46,7 +43,7 @@ const statusLine = computed(() => {
   if (qrState.value === 'expired') return qrMessage.value || '二维码已过期，点击二维码刷新';
   if (qrState.value === 'failed' && qrMessage.value) return qrMessage.value;
   if (qrMessage.value && qrMessage.value !== '等待扫码') return qrMessage.value;
-  return scanHint.value;
+  return scanHint;
 });
 
 const isQrError = computed(
@@ -97,7 +94,6 @@ async function startQr(): Promise<void> {
   }
   qrSessionId.value = started.sessionId;
   qrImage.value = started.qrDataUrl || started.qrImageUrl || '';
-  qrTips.value = started.qrTips || '';
   qrMessage.value = '等待扫码';
   void runQrLoop(epoch, started.sessionId);
 }
