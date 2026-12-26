@@ -8,7 +8,7 @@ export type TaskbarPausedDisplay = 'cover' | 'name' | 'both';
 
 /** 单行模式字号上限（DIP）。 */
 export const MAX_TASKBAR_LYRIC_FONT_SIZE = 48;
-/** 两行模式字号上限（DIP），设置滑杆、持久化夹取与渲染层共用同一上限。 */
+/** 两行模式字号上限（DIP），设置滑杆上限与读取侧生效值夹取共用。 */
 export const TASKBAR_TWO_LINE_MAX_FONT_SIZE = 22;
 
 export interface TaskbarLyricSettings {
@@ -61,7 +61,7 @@ export function taskbarLyricFontSizeMax(
     : TASKBAR_TWO_LINE_MAX_FONT_SIZE;
 }
 
-/** 当前生效模式下实际生效的字号：夹在对应上限内，保证保存值、滑杆显示与实际渲染一致。 */
+/** 当前生效模式下实际生效的字号：读取侧夹在 [11, 模式上限]；持久化保留原值，切回单行即可恢复大字号偏好。 */
 export function taskbarLyricEffectiveFontSize(
   settings: Pick<TaskbarLyricSettings, 'fontSize' | 'singleLine' | 'playingDisplay'>,
 ): number {
@@ -117,15 +117,14 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
       ? legacyPlayingDisplay(legacy)
       : defaults.playingDisplay;
   const singleLine = typeof value.singleLine === 'boolean' ? value.singleLine : defaults.singleLine;
-  // 持久化字号按当前模式上限夹取，封面态或两行模式不保留超出滑杆上限的大字号；
-  // 单行生效时上限放开到 48，保证保存值、滑杆显示与渲染层 --font-size 三者一致。
-  const fontSizeMax = taskbarLyricFontSizeMax({ singleLine, playingDisplay });
+  // 持久化只做 11–48 范围校验；按模式夹取交给读取侧 taskbarLyricEffectiveFontSize，
+  // 避免关闭单行或切到只显示封面时把大字号偏好永久截断成 22。
   const normalized: TaskbarLyricSettings = {
     position: ['auto', 'left', 'middle', 'right'].includes(value.position ?? '')
       ? value.position!
       : defaults.position,
     maxWidth: number(value.maxWidth, defaults.maxWidth, 160, 800),
-    fontSize: number(value.fontSize, defaults.fontSize, 11, fontSizeMax),
+    fontSize: number(value.fontSize, defaults.fontSize, 11, MAX_TASKBAR_LYRIC_FONT_SIZE),
     fontFamily:
       typeof value.fontFamily === 'string' && value.fontFamily.trim()
         ? value.fontFamily.trim()

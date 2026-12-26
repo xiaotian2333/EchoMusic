@@ -430,9 +430,9 @@ const retryStats = () => {
   void historyStore.hydrate();
 };
 
-/** 播放统计区中的歌曲（hero「再听一次」与 Top 歌曲 tile 共用） */
-const playStatSong = async (id: string) => {
-  const entry = historyStore.entries.find((item) => resolveSongId(item.song) === id);
+/** 播放统计区中的歌曲（hero「再听一次」与 Top 歌曲 tile 共用）：按 historyKey 精确定位，避免同号不同组串歌 */
+const playStatSong = async (key: string) => {
+  const entry = historyStore.entries.find((item) => item.historyKey === key);
   if (!entry) return;
   await replaceQueueAndPlay(playlistStore, playerStore, [entry.song], 0, entry.song, {
     queueId: 'queue:history',

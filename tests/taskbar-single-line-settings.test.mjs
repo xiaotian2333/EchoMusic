@@ -176,18 +176,14 @@ test('单行模式默认关闭；开启后下发设置、禁用显示翻译开�
   const doubleSlider = section.control('任务栏歌词字号');
   assert.equal(propValue(doubleSlider, 'max'), 22, '关闭单行后滑杆上限恢复 22');
   assert.equal(propValue(doubleSlider, 'modelValue'), 22, '关闭单行后滑杆显示值不超出上限');
-  assert.equal(
-    section.context.barSettings.value.fontSize,
-    22,
-    '关闭单行后持久化字号按两行上限夹取，避免界面与落盘不一致',
-  );
+  assert.equal(section.context.barSettings.value.fontSize, 36, '大字号偏好保留，不被截断丢失');
   assert.equal(section.hasText('单行模式可设置更大字号'), false, '两行模式不展示单行字号提示');
 
   await triggerChange(section.control('单行模式'), true);
   assert.equal(
     propValue(section.control('任务栏歌词字号'), 'modelValue'),
-    22,
-    '重开单行沿用夹取后的 22，而不是丢失前残留的 36',
+    36,
+    '重开单行恢复大字号',
   );
   assert.equal(section.hasText('单行模式可设置更大字号'), true);
 });
@@ -216,9 +212,19 @@ test('两行模式高字号按两行上限显示；封面隐藏单行开关时�
   assert.equal(cover.hasText('单行模式下禁止显示翻译和音译'), false, '封面态隐藏单行相关提示');
 
   await triggerCommit(coverSlider, 36);
-  assert.equal(cover.context.barSettings.value.fontSize, 22, '封面态提交大字号也按两行上限持久化');
+  assert.equal(cover.context.barSettings.value.fontSize, 36, '封面态持久化仍保留大字号偏好');
+  assert.equal(
+    propValue(cover.control('任务栏歌词字号'), 'modelValue'),
+    22,
+    '封面态持久化保留 36 后，滑杆显示值仍按生效字号夹取为 22',
+  );
+  assert.equal(
+    sharedTaskbar.taskbarLyricEffectiveFontSize(cover.context.barSettings.value),
+    22,
+    '封面态实际生效字号按两行上限夹取',
+  );
 
-  // 共享判定的唯一口径与持久化夹取规则。
+  // 共享判定的唯一口径与持久化范围校验规则。
   assert.equal(
     sharedTaskbar.isTaskbarSingleLineEffective({ singleLine: true, playingDisplay: 'cover' }),
     false,
@@ -245,8 +251,18 @@ test('两行模式高字号按两行上限显示；封面隐藏单行开关时�
       singleLine: true,
       playingDisplay: 'cover',
     }).fontSize,
-    22,
-    '封面态持久化字号按两行上限夹取',
+    36,
+    '封面态持久化字号保留 11–48 内的原值',
+  );
+  assert.equal(
+    sharedTaskbar.normalizeTaskbarLyricSettings({ fontSize: 999 }).fontSize,
+    48,
+    '持久化字号超出 48 时夹取到 48',
+  );
+  assert.equal(
+    sharedTaskbar.normalizeTaskbarLyricSettings({ fontSize: 5 }).fontSize,
+    11,
+    '持久化字号低于 11 时夹取到 11',
   );
   assert.equal(
     sharedTaskbar.normalizeTaskbarLyricSettings({
