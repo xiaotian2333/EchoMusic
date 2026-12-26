@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { buildSync } from 'esbuild';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import { test } from 'node:test';
-import { transformSync } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const code = transformSync(
-  readFileSync(new URL('../src/main/mediaTransport/genaReceiver.ts', import.meta.url), 'utf8'),
-  { loader: 'ts', format: 'cjs' },
-).code;
+const code = buildSync({
+  entryPoints: [
+    fileURLToPath(new URL('../src/main/mediaTransport/genaReceiver.ts', import.meta.url)),
+  ],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  write: false,
+}).outputFiles[0].text;
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
 const { GenaReceiver, parseLastChange } = mod.exports;
@@ -403,7 +408,7 @@ test('GENA receiver EADDRNOTAVAIL fallback uses a different local address when r
   }
 });
 
-test('GENA receiver EADDRNOTAVAIL fallback uses wildcard listen when no local address is enumerable', async () => {
+test('GENA receiver EADDRNOTAVAIL fallback uses loopback instead of wildcard when no LAN IPv4 exists', async () => {
   const originalListen = http.Server.prototype.listen;
   const originalNetworkInterfaces = os.networkInterfaces;
   const attemptedHosts = [];
@@ -424,10 +429,83 @@ test('GENA receiver EADDRNOTAVAIL fallback uses wildcard listen when no local ad
   try {
     const port = await receiver.start(0);
     assert.ok(port > 0);
-    assert.deepEqual(attemptedHosts, ['192.0.2.55', '0.0.0.0']);
-    assert.equal(receiver.bindHost, '0.0.0.0');
-    assert.equal(receiver.server.address().address, '0.0.0.0');
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '127.0.0.1']);
+    assert.equal(receiver.bindHost, '127.0.0.1');
+    assert.equal(receiver.server.address().address, '127.0.0.1');
     assert.ok(receiver.callbackUrl('avt', 'tok').startsWith(`http://127.0.0.1:${port}/`));
+  } finally {
+    http.Server.prototype.listen = originalListen;
+    os.networkInterfaces = originalNetworkInterfaces;
+    await receiver.stop();
+  }
+});
+
+test('GENA receiver EADDRNOTAVAIL fallback picks physical private IPv4 instead of virtual or public NICs', async () => {
+  const originalListen = http.Server.prototype.listen;
+  const originalNetworkInterfaces = os.networkInterfaces;
+  const attemptedHosts = [];
+  http.Server.prototype.listen = function (port, host, ...rest) {
+    attemptedHosts.push(host);
+    if (host === '192.0.2.55') {
+      process.nextTick(() => {
+        const error = new Error('listen EADDRNOTAVAIL 192.0.2.55');
+        error.code = 'EADDRNOTAVAIL';
+        this.emit('error', error);
+      });
+      return this;
+    }
+    return originalListen.call(this, port, '127.0.0.1', ...rest);
+  };
+  os.networkInterfaces = () => ({
+    'vEthernet (Default Switch)': [
+      { family: 'IPv4', address: '172.26.32.1', netmask: '255.255.240.0', internal: false },
+    ],
+    tailscale0: [
+      { family: 'IPv4', address: '100.64.0.5', netmask: '255.255.255.255', internal: false },
+    ],
+    'Ethernet 2': [
+      { family: 'IPv4', address: '203.0.113.10', netmask: '255.255.255.0', internal: false },
+    ],
+    WLAN: [{ family: 'IPv4', address: '192.168.31.50', netmask: '255.255.255.0', internal: false }],
+  });
+  const receiver = new GenaReceiver({ resolveBindHost: () => '192.0.2.55', log: () => {} });
+  try {
+    const port = await receiver.start(0);
+    assert.ok(port > 0);
+    assert.deepEqual(attemptedHosts, ['192.0.2.55', '192.168.31.50']);
+    assert.equal(receiver.bindHost, '192.168.31.50');
+  } finally {
+    http.Server.prototype.listen = originalListen;
+    os.networkInterfaces = originalNetworkInterfaces;
+    await receiver.stop();
+  }
+});
+
+test('GENA receiver throws EADDRNOTAVAIL without wildcard or self-retry when target loopback is unavailable', async () => {
+  const originalListen = http.Server.prototype.listen;
+  const originalNetworkInterfaces = os.networkInterfaces;
+  const attemptedHosts = [];
+  http.Server.prototype.listen = function (_port, host) {
+    attemptedHosts.push(host);
+    process.nextTick(() => {
+      const error = new Error(`listen EADDRNOTAVAIL ${host}`);
+      error.code = 'EADDRNOTAVAIL';
+      this.emit('error', error);
+    });
+    return this;
+  };
+  os.networkInterfaces = () => ({
+    lo: [{ family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true }],
+  });
+  const receiver = new GenaReceiver({ bindHost: '127.0.0.1', log: () => {} });
+  try {
+    await assert.rejects(receiver.start(0), (error) => error.code === 'EADDRNOTAVAIL');
+    assert.deepEqual(
+      attemptedHosts,
+      ['127.0.0.1'],
+      '目标地址已无回退候选时直接抛错，不重试自身或 0.0.0.0',
+    );
+    assert.equal(receiver.port, 0);
   } finally {
     http.Server.prototype.listen = originalListen;
     os.networkInterfaces = originalNetworkInterfaces;

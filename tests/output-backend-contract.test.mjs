@@ -30,6 +30,7 @@ const gena = compile('../src/main/mediaTransport/genaReceiver.ts', {
   'node:http': http,
   'node:crypto': { randomBytes },
   'node:os': os,
+  './mediaServer': { pickLanIpv4: () => '192.168.1.10' },
 });
 const { DlnaBackend } = compile('../src/main/mediaTransport/dlnaAdapter.ts', {
   events: { EventEmitter },

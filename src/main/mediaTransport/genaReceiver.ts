@@ -13,6 +13,7 @@
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
+import { pickLanIpv4 } from './mediaServer';
 
 const MAX_EVENT_BYTES = 1024 * 1024;
 
@@ -45,14 +46,15 @@ function localIpv4Addresses(): string[] {
   }
 }
 
-/** EADDRNOTAVAIL 兜底：优先最新解析出的不同地址，否则退回其他本机地址或通配监听。 */
+/**
+ * EADDRNOTAVAIL 兜底：优先采用最新解析出的不同地址（由 resolveBindHost 提供）；
+ * 否则与 MediaServer 同一策略复用 pickLanIpv4（私网段过滤 + 物理网卡优先），
+ * 不再回退任意 VPN/虚拟网卡或 0.0.0.0 通配监听。pickLanIpv4 无可用局域网地址时返回
+ * 127.0.0.1，若与 targetHost 相同则由调用方抛原始错误。
+ */
 function resolveFallbackBindHost(targetHost: string, freshResolvedHost: string): string {
   if (freshResolvedHost && freshResolvedHost !== targetHost) return freshResolvedHost;
-  const addresses = localIpv4Addresses().filter((address) => address !== targetHost);
-  const nonLoopback = addresses.find((address) => !address.startsWith('127.'));
-  if (nonLoopback) return nonLoopback;
-  if (addresses[0]) return addresses[0];
-  return targetHost === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0';
+  return pickLanIpv4();
 }
 interface SubscriptionGrant {
   sid: string;
@@ -202,7 +204,7 @@ export class GenaReceiver {
       return await this.listenOnce(port, targetHost);
     } catch (error) {
       // 固定 bindHost 或动态解析结果失效（EADDRNOTAVAIL）时不能原样重试同一地址：
-      // 优先用最新解析出的不同地址，否则真正回退到其他本机地址或通配监听。
+      // 优先用最新解析出的不同地址，否则经 pickLanIpv4 重选局域网地址（不通配监听 0.0.0.0）。
       if ((error as NodeJS.ErrnoException)?.code !== 'EADDRNOTAVAIL') throw error;
       this.unavailableBindHost = targetHost;
       this.unavailableNetworkSignature = localNetworkSignature();
