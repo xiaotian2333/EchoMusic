@@ -115,6 +115,84 @@ test('新增分皮肤默认值与 Next 口径一致', () => {
   assert.equal(config.LYRIC_SKIN_AMLL_DEFAULTS.highRefreshRate, false);
 });
 
+test('全部内置皮肤自动收起开关默认关闭、延迟夹取 5~60 且按皮肤键独立持久化', () => {
+  const defaultsFor = {
+    'host:cover': config.LYRIC_SKIN_COVER_DEFAULTS,
+    'host:portrait': config.LYRIC_SKIN_PORTRAIT_DEFAULTS,
+    'host:lyric': config.LYRIC_SKIN_LYRIC_DEFAULTS,
+    'host:amll': config.LYRIC_SKIN_AMLL_DEFAULTS,
+    'host:fullCover': config.LYRIC_SKIN_FULL_COVER_DEFAULTS,
+    'host:ktv': config.LYRIC_SKIN_KTV_DEFAULTS,
+  };
+  const keys = Object.keys(defaultsFor);
+  assert.deepEqual(keys.slice().sort(), Object.values(config.HOST_SKIN_KEYS).slice().sort());
+
+  for (const [key, defaults] of Object.entries(defaultsFor)) {
+    assert.equal(defaults.autoCollapseEnabled, false);
+    assert.equal(defaults.autoCollapseDelay, 5);
+
+    const normalized = normalizeLyricSkinSettings(defaults, {
+      autoCollapseEnabled: 'yes',
+      autoCollapseDelay: 120.6,
+      collapseHideControls: true,
+    });
+    assert.equal(normalized.autoCollapseEnabled, false);
+    assert.equal(normalized.autoCollapseDelay, 60);
+    if (key === 'host:portrait') {
+      assert.equal(defaults.collapseHideControls, false);
+      assert.equal(normalized.collapseHideControls, true);
+    } else {
+      // 非写真皮肤只有隐藏控制栏能力，不声明写真专用的「收起时隐藏控制栏」字段
+      assert.equal('collapseHideControls' in defaults, false);
+      assert.equal('collapseHideControls' in normalized, false);
+    }
+    assert.equal(
+      normalizeLyricSkinSettings(defaults, { autoCollapseDelay: 1 }).autoCollapseDelay,
+      5,
+    );
+  }
+
+  const useLyricSkin = loadUseLyricSkin();
+  // 模拟 AutoCollapseSkinSettings 的 preserveExtraFields 局部读写：不覆盖同皮肤其它字段
+  settingStore.lyricsPageSkinConfigs = { 'host:cover': { dynamicAlbumCover: true } };
+  keys.forEach((key, index) => {
+    const handle = useLyricSkin(key, defaultsFor[key], { preserveExtraFields: true });
+    handle.patch({
+      autoCollapseEnabled: index % 2 === 0,
+      autoCollapseDelay: 10 + index,
+    });
+  });
+  keys.forEach((key, index) => {
+    const handle = useLyricSkin(key, defaultsFor[key]);
+    assert.equal(handle.settings.value.autoCollapseEnabled, index % 2 === 0);
+    assert.equal(handle.settings.value.autoCollapseDelay, 10 + index);
+  });
+  assert.equal(settingStore.lyricsPageSkinConfigs['host:cover'].dynamicAlbumCover, true);
+
+  // 关闭封面自己的开关不影响写真；写真的 collapseHideControls 只存在写真自己的配置里
+  useLyricSkin('host:cover', defaultsFor['host:cover'], { preserveExtraFields: true }).patch({
+    autoCollapseEnabled: false,
+  });
+  assert.equal(
+    useLyricSkin('host:cover', defaultsFor['host:cover']).settings.value.autoCollapseEnabled,
+    false,
+  );
+  assert.equal(
+    useLyricSkin('host:cover', defaultsFor['host:cover']).settings.value.dynamicAlbumCover,
+    true,
+  );
+  const portraitHandle = useLyricSkin('host:portrait', defaultsFor['host:portrait'], {
+    preserveExtraFields: true,
+  });
+  portraitHandle.patch({ collapseHideControls: true });
+  assert.equal(
+    useLyricSkin('host:cover', defaultsFor['host:cover']).settings.value.collapseHideControls,
+    undefined,
+  );
+  assert.equal(portraitHandle.settings.value.collapseHideControls, true);
+  settingStore.lyricsPageSkinConfigs = {};
+});
+
 test('配置规范化按 Next 范围夹取数值并回退非法输入', () => {
   const n = (stored) => normalizeLyricSkinSettings(config.LYRIC_SKIN_KTV_DEFAULTS, stored);
   assert.equal(n({ fontScale: 9 }).fontScale, 1.4);

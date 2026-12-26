@@ -88,6 +88,7 @@ const scrollTargetIndex = ref(-1);
 const reducedMotion = ref(false);
 let lyricEffectHostRegistration: ReturnType<typeof registerPluginLyricEffectHost> | null = null;
 let reducedMotionQuery: MediaQueryList | null = null;
+let containerResizeObserver: ResizeObserver | null = null;
 
 const collapsedRef = computed(() => props.collapsed);
 
@@ -473,9 +474,19 @@ onMounted(() => {
     setupLyricEffectHost();
     scrollToLine(scrollIndex.value, false);
   });
+  // 收起态下容器高度变化（如底部控制栏显隐过渡、窗口缩放）时实时重新贴底定位，
+  // 避免容器底边上移而滚动位置未更新导致歌词被控制栏遮挡。
+  if (typeof ResizeObserver !== 'undefined' && lyricListRef.value) {
+    containerResizeObserver = new ResizeObserver(() => {
+      if (props.collapsed) scrollToLine(scrollIndex.value, false, true);
+    });
+    containerResizeObserver.observe(lyricListRef.value);
+  }
 });
 
 onUnmounted(() => {
+  containerResizeObserver?.disconnect();
+  containerResizeObserver = null;
   stopRaf();
   dispose();
   lyricEffectHostRegistration?.dispose();

@@ -26,6 +26,7 @@ import {
   lyricColorPresetsFor,
   getLyricCoverDynamicOption,
 } from '@/composables/useLyricColorPicker';
+import AutoCollapseSkinSettings from './AutoCollapseSkinSettings.vue';
 
 const { settings, patch } = useLyricSkin<LyricSkinConfigKtv>(
   HOST_SKIN_KEYS.ktv,
@@ -263,6 +264,8 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_KTV_DEFAULTS });
         @update:model-value="(value) => patch({ wordFadeWidth: value })"
       />
     </SkinSettingSection>
+
+    <AutoCollapseSkinSettings :skin-key="HOST_SKIN_KEYS.ktv" />
 
     <div class="skin-settings-footer">
       <Button

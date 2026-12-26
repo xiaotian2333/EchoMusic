@@ -52,38 +52,54 @@ export const LYRIC_TEXT_STYLE_DEFAULTS: LyricTextStyleConfig = {
   secondaryUseCoverColor: false,
 };
 
-export interface LyricSkinConfigCover extends LyricTextStyleConfig {
+/**
+ * 全部内置皮肤共用的自动收起配置；每个皮肤各持一份独立配置，开关默认关闭。
+ * 写真收起的是歌词本身（另可选同时隐藏控制栏）；其它内置皮肤歌词不变，仅隐藏底部控制栏。
+ */
+export interface LyricAutoCollapseConfig extends Record<string, unknown> {
+  autoCollapseEnabled: boolean;
+  autoCollapseDelay: number;
+}
+
+export interface LyricSkinConfigCover extends LyricTextStyleConfig, LyricAutoCollapseConfig {
   dynamicAlbumCover: boolean;
 }
 
+export const LYRIC_AUTO_COLLAPSE_DEFAULTS: LyricAutoCollapseConfig = {
+  autoCollapseEnabled: false,
+  autoCollapseDelay: 5,
+};
+
 export const LYRIC_SKIN_COVER_DEFAULTS: LyricSkinConfigCover = {
   ...LYRIC_TEXT_STYLE_DEFAULTS,
+  ...LYRIC_AUTO_COLLAPSE_DEFAULTS,
   dynamicAlbumCover: false,
 };
 
-/** 歌词皮肤配置即歌词文本样式本身。 */
-export type LyricSkinConfigLyric = LyricTextStyleConfig;
+/** 简洁歌词皮肤配置：歌词文本样式 + 自动收起。 */
+export type LyricSkinConfigLyric = LyricTextStyleConfig & LyricAutoCollapseConfig;
 
-export const LYRIC_SKIN_LYRIC_DEFAULTS: LyricSkinConfigLyric = { ...LYRIC_TEXT_STYLE_DEFAULTS };
+export const LYRIC_SKIN_LYRIC_DEFAULTS: LyricSkinConfigLyric = {
+  ...LYRIC_TEXT_STYLE_DEFAULTS,
+  ...LYRIC_AUTO_COLLAPSE_DEFAULTS,
+};
 
-export interface LyricSkinConfigPortrait extends LyricTextStyleConfig {
+export interface LyricSkinConfigPortrait extends LyricTextStyleConfig, LyricAutoCollapseConfig {
   backdropOpacity: number;
   carouselEnabled: boolean;
   carouselInterval: number;
   portraitFallbackCover: boolean;
-  autoCollapseEnabled: boolean;
-  autoCollapseDelay: number;
+  /** 写真歌词收起时是否同时隐藏底部控制栏（仅写真使用）。 */
   collapseHideControls: boolean;
 }
 
 export const LYRIC_SKIN_PORTRAIT_DEFAULTS: LyricSkinConfigPortrait = {
   ...LYRIC_TEXT_STYLE_DEFAULTS,
+  ...LYRIC_AUTO_COLLAPSE_DEFAULTS,
   backdropOpacity: 50,
   carouselEnabled: true,
   carouselInterval: 15,
   portraitFallbackCover: false,
-  autoCollapseEnabled: true,
-  autoCollapseDelay: 5,
   collapseHideControls: false,
 };
 
@@ -95,7 +111,7 @@ export const LYRIC_SKIN_PORTRAIT_DEFAULTS: LyricSkinConfigPortrait = {
  * unplayedTextColor / secondaryTextColor(+UseCoverColor) / fontScale / fontWeight /
  * lineSpacingScale / secondarySpacingScale 未在此声明，避免出现无效设置项。
  */
-export interface LyricSkinConfigAmllBase extends Record<string, unknown> {
+export interface LyricSkinConfigAmllBase extends Record<string, unknown>, LyricAutoCollapseConfig {
   /** 活跃歌词行在组件高度上的居停位置，0.0～1.0，默认 0.5（垂直居中）。 */
   alignPosition: number;
   /** 是否使用物理弹簧算法驱动歌词位移动画。 */
@@ -121,6 +137,7 @@ export interface LyricSkinConfigAmll extends LyricSkinConfigAmllBase {
 }
 
 const LYRIC_SKIN_AMLL_BASE_DEFAULTS: LyricSkinConfigAmllBase = {
+  ...LYRIC_AUTO_COLLAPSE_DEFAULTS,
   alignPosition: 0.5,
   enableSpring: true,
   highRefreshRate: false,
@@ -160,7 +177,7 @@ export const LYRIC_SKIN_FULL_COVER_DEFAULTS: LyricSkinConfigFullCover = {
  * KTV 模式：背景视频（歌曲 MV / 服务端兜底背景视频）+ 卡拉 OK 风格逐字歌词。
  * 字段与 Next Ktv 分支对齐：不含弹簧/模糊/缩放/隐藏已播放/歌词位置（Next KTV 提前返回空 key）。
  */
-export interface LyricSkinConfigKtv extends Record<string, unknown> {
+export interface LyricSkinConfigKtv extends Record<string, unknown>, LyricAutoCollapseConfig {
   /** 是否加载 KTV 背景视频；关闭或无可用视频时回退普通歌词页背景 */
   backgroundVideo: boolean;
   /** /ktv/bg/video 的 quality 参数：1 标清 / 2 高清（默认 QHD）/ 3 超清 / 4 原画 */
@@ -190,6 +207,7 @@ export interface LyricSkinConfigKtv extends Record<string, unknown> {
 }
 
 export const LYRIC_SKIN_KTV_DEFAULTS: LyricSkinConfigKtv = {
+  ...LYRIC_AUTO_COLLAPSE_DEFAULTS,
   backgroundVideo: true,
   videoQuality: 2,
   videoFit: false,
@@ -448,6 +466,9 @@ export function normalizeLyricSkinSettings<T extends Record<string, unknown>>(
         break;
       case 'videoQuality':
         result[key] = clampFiniteNumber(raw, fallback, 1, 4, true);
+        break;
+      case 'autoCollapseDelay':
+        result[key] = clampFiniteNumber(raw, fallback, 5, 60, true);
         break;
       case 'playedColor':
       case 'unplayedColor':
