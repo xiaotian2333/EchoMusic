@@ -1,3 +1,4 @@
+import { isNavigationFailure, NavigationFailureType } from 'vue-router';
 import type { RouteLocationRaw, Router } from 'vue-router';
 
 /**
@@ -142,28 +143,54 @@ export const createPluginNavigationApi = (router: Router, isActive?: () => boole
       return reject('Unavailable', 'Host page or resource is unavailable');
     }
 
-    // vue-router 守卫中止或重定向时 push/replace 会 resolve 一个 NavigationFailure 而非抛错：
-    // 必须检查返回值与当前路由，未真正落到目标路由时拒绝，不能返回伪成功快照。
+    // vue-router 对守卫中止、重定向、重复导航会 resolve NavigationFailure 而非抛错：
+    // - duplicated：目标页已在当前位置（或重定向后回到当前页），属于幂等成功；
+    // - settings：真实全局守卫打开设置对话框后 return false（aborted），属正常路径，特判成功；
+    // - home：跳到 /main 由守卫解析用户配置的首页入口，无失败即成功并返回实际落地的路由名；
+    // - 其余页面：仍要求无 failure 且真正落到目标路由，避免守卫拦截时返回伪成功快照。
+    const duplicated = isNavigationFailure(failure, NavigationFailureType.duplicated);
+    if (failure && !duplicated) {
+      const settingsDialogHandled =
+        name === 'settings' && isNavigationFailure(failure, NavigationFailureType.aborted);
+      if (!settingsDialogHandled) {
+        reject('Unavailable', 'Host navigation was cancelled or redirected');
+      }
+    }
+
     const current = router.currentRoute.value;
+    const buildSnapshot = (routeName: string, fallbackResource: string): HostNavigationSnapshot => {
+      const paramsId = current?.params?.id;
+      const currentResource = Array.isArray(paramsId) ? paramsId[0] : paramsId;
+      const back = typeof window !== 'undefined' ? window.history?.state?.back : null;
+      const forward = typeof window !== 'undefined' ? window.history?.state?.forward : null;
+      return {
+        name: routeName,
+        resourceId:
+          routeName === 'settings'
+            ? ''
+            : currentResource !== undefined && currentResource !== null
+              ? String(currentResource)
+              : fallbackResource,
+        query: { ...cleanQuery },
+        canGoBack: back !== null && back !== undefined,
+        canGoForward: forward !== null && forward !== undefined,
+      };
+    };
+
+    if (name === 'settings') {
+      // 设置以对话框形式打开，路由地址不切换到 settings；快照 name 返回请求的 settings。
+      return buildSnapshot('settings', '');
+    }
+
     const landed = Boolean(current && String(current.name ?? '') === name);
-    if (failure || !landed) {
+    if (!landed && name !== 'home') {
+      reject('Unavailable', 'Host navigation was cancelled or redirected');
+    }
+    if (!current) {
       reject('Unavailable', 'Host navigation was cancelled or redirected');
     }
 
-    const paramsId = current?.params?.id;
-    const currentResource = Array.isArray(paramsId) ? paramsId[0] : paramsId;
-    const back = typeof window !== 'undefined' ? window.history?.state?.back : null;
-    const forward = typeof window !== 'undefined' ? window.history?.state?.forward : null;
-    return {
-      name: String(current?.name ?? name),
-      resourceId:
-        currentResource !== undefined && currentResource !== null
-          ? String(currentResource)
-          : resource,
-      query: { ...cleanQuery },
-      canGoBack: back !== null && back !== undefined,
-      canGoForward: forward !== null && forward !== undefined,
-    };
+    return buildSnapshot(String(current?.name ?? name), resource);
   };
 
   return { available, navigate };
