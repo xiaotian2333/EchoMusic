@@ -5,7 +5,9 @@ import { createAccentPaletteFromPrimary } from '../../shared/accentPalette';
 import { buildFontFamily } from '../../shared/font';
 import {
   DEFAULT_TASKBAR_LYRIC_SETTINGS,
+  isTaskbarSingleLineEffective,
   normalizeTaskbarLyricSettings,
+  taskbarLyricEffectiveFontSize,
   type TaskbarContentAlign,
   type TaskbarLyricState,
 } from '../../shared/taskbar';
@@ -35,6 +37,8 @@ import { resolveContentWidth, MIN_CONTENT_WIDTH } from './lyricWidth';
 const { snapshot, playback, lyric, line, nextLine, lineEndLine, timeMs, error } =
   useTaskbarLyrics();
 const settings = ref({ ...DEFAULT_TASKBAR_LYRIC_SETTINGS });
+/** 单行模式唯一生效口径：播放态只留封面时不算单行，字号上限回到两行档。 */
+const singleLineEffective = computed(() => isTaskbarSingleLineEffective(settings.value));
 const dark = ref(true);
 const anchor = ref<'left' | 'center' | 'right'>('left');
 const maxWidth = ref(400);
@@ -62,7 +66,7 @@ const colors = computed(() => {
     '--bg': palette.main,
     '--accent': accent,
     '--accent-text': createAccentPaletteFromPrimary(accent, dark.value, [palette.main]).primaryText,
-    '--font-size': `${settings.value.fontSize}px`,
+    '--font-size': `${taskbarLyricEffectiveFontSize(settings.value)}px`,
     '--lyric-unplayed': palette.secondary,
     fontFamily: resolveFontFamily(),
   };
@@ -75,7 +79,7 @@ const primary = computed(
 const secondaryContent = computed(() => {
   if (error.value) return { text: '', kind: 'metadata' } as const;
   // 单行模式只保留主行：副行置空同时让副行宽度缓存归零，不改动已保存的翻译偏好。
-  if (settings.value.singleLine) return { text: '', kind: 'metadata' } as const;
+  if (singleLineEffective.value) return { text: '', kind: 'metadata' } as const;
   if (line.value) {
     if (settings.value.showTranslation && line.value.translated)
       return { text: line.value.translated, kind: 'translation' } as const;
@@ -539,7 +543,7 @@ onUnmounted(() => {
         <div class="details" :class="{ 'has-progress': playback && duration }">
           <div
             class="copy"
-            :class="{ collapsed: !lyricsActive, 'single-line': settings.singleLine }"
+            :class="{ collapsed: !lyricsActive, 'single-line': singleLineEffective }"
             :aria-hidden="expanded || !lyricsActive"
           >
             <!-- 所有行共用歌词区裁切：下一句复用移位，翻译随所属主行整块切出。

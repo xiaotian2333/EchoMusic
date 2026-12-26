@@ -407,16 +407,52 @@ test('settings persist, clamp malformed inputs, and all mutations reject foreign
     { maxWidth: Infinity, fontSize: 999, playingDisplay: 'cover' },
   );
   assert.equal(s.settings.maxWidth, 400);
-  assert.equal(s.settings.fontSize, shared.MAX_TASKBAR_LYRIC_FONT_SIZE);
-  assert.equal(set({ sender: { id: 1 } }, { fontSize: 36 }).settings.fontSize, 36);
+  assert.equal(
+    s.settings.fontSize,
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '封面态按两行上限夹取字号',
+  );
+  const coverHighFont = set({ sender: { id: 1 } }, { fontSize: 36 });
+  assert.equal(
+    coverHighFont.settings.fontSize,
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '封面态即使提交较高字号也按两行上限夹取',
+  );
   assert.equal(f.settings.taskbarLyric.playingDisplay, 'cover');
   assert.equal(s.settings.singleLine, false);
-  const single = set({ sender: { id: 1 } }, { singleLine: true });
-  assert.equal(single.settings.singleLine, true);
+
+  const singleOnCover = set({ sender: { id: 1 } }, { singleLine: true });
+  assert.equal(singleOnCover.settings.singleLine, true);
+  assert.equal(
+    singleOnCover.settings.fontSize,
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '封面态即使开启单行也不放宽字号上限',
+  );
   assert.equal(f.settings.taskbarLyric.singleLine, true);
+
+  const lyricsSingle = set({ sender: { id: 1 } }, { playingDisplay: 'lyrics' });
+  assert.equal(lyricsSingle.settings.singleLine, true);
+  assert.equal(lyricsSingle.settings.fontSize, shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE);
+  const singleLargeFont = set({ sender: { id: 1 } }, { fontSize: 36 });
+  assert.equal(singleLargeFont.settings.fontSize, 36, '单行生效时允许保存 48 以内的大字号');
+  const hugeSingleFont = set({ sender: { id: 1 } }, { fontSize: 999 });
+  assert.equal(
+    hugeSingleFont.settings.fontSize,
+    shared.MAX_TASKBAR_LYRIC_FONT_SIZE,
+    '单行生效时字号夹取到 48',
+  );
+  const backToCover = set({ sender: { id: 1 } }, { playingDisplay: 'cover' });
+  assert.equal(
+    backToCover.settings.fontSize,
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '切回封面态后字号按两行上限夹取',
+  );
+
   const invalidSingle = set({ sender: { id: 1 } }, { singleLine: 'yes' });
   assert.equal(invalidSingle.settings.singleLine, false, '非布尔单行开关回退默认值');
   assert.equal(shared.normalizeTaskbarLyricSettings({}).singleLine, false, '单行模式默认关闭');
+  assert.equal(shared.MAX_TASKBAR_LYRIC_FONT_SIZE, 48);
+  assert.equal(shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE, 22);
   assert.throws(
     () => f.handlers.get('taskbar-player:set-enabled')({ sender: { id: 1 } }, 'yes'),
     /state/,

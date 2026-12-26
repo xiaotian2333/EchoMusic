@@ -6,8 +6,10 @@ export type TaskbarPlayingDisplay = 'cover' | 'lyrics' | 'both';
 /** 暂停中显示什么：只要封面、只要「歌名·歌手」、封面与歌名并排。 */
 export type TaskbarPausedDisplay = 'cover' | 'name' | 'both';
 
-/** 单行模式字号上限（DIP）；两行模式仍由设置滑杆限制在 22，渲染层再按高度自适应。 */
+/** 单行模式字号上限（DIP）。 */
 export const MAX_TASKBAR_LYRIC_FONT_SIZE = 48;
+/** 两行模式字号上限（DIP），设置滑杆、持久化夹取与渲染层共用同一上限。 */
+export const TASKBAR_TWO_LINE_MAX_FONT_SIZE = 22;
 
 export interface TaskbarLyricSettings {
   position: 'auto' | 'left' | 'middle' | 'right';
@@ -39,6 +41,35 @@ const isPlayingDisplay = (input: unknown): input is TaskbarPlayingDisplay =>
   typeof input === 'string' && (PLAYING_DISPLAYS as readonly string[]).includes(input);
 const isPausedDisplay = (input: unknown): input is TaskbarPausedDisplay =>
   typeof input === 'string' && (PAUSED_DISPLAYS as readonly string[]).includes(input);
+
+/**
+ * 单行模式是否真正生效的唯一判定：开关打开且播放态不只显示封面。
+ * 播放态只留封面时歌词区不渲染、设置里单行开关也被隐藏，字号上限与渲染均按两行口径。
+ */
+export function isTaskbarSingleLineEffective(
+  settings: Pick<TaskbarLyricSettings, 'singleLine' | 'playingDisplay'>,
+): boolean {
+  return Boolean(settings.singleLine) && settings.playingDisplay !== 'cover';
+}
+
+/** 当前生效模式下允许的字号上限：单行生效 48，其余（含封面态）22。 */
+export function taskbarLyricFontSizeMax(
+  settings: Pick<TaskbarLyricSettings, 'singleLine' | 'playingDisplay'>,
+): number {
+  return isTaskbarSingleLineEffective(settings)
+    ? MAX_TASKBAR_LYRIC_FONT_SIZE
+    : TASKBAR_TWO_LINE_MAX_FONT_SIZE;
+}
+
+/** 当前生效模式下实际生效的字号：夹在对应上限内，保证保存值、滑杆显示与实际渲染一致。 */
+export function taskbarLyricEffectiveFontSize(
+  settings: Pick<TaskbarLyricSettings, 'fontSize' | 'singleLine' | 'playingDisplay'>,
+): number {
+  const raw = Number.isFinite(settings.fontSize)
+    ? settings.fontSize
+    : DEFAULT_TASKBAR_LYRIC_SETTINGS.fontSize;
+  return Math.min(taskbarLyricFontSizeMax(settings), Math.max(11, raw));
+}
 
 /** 旧版本存的是 showCover / showLyrics / showNowPlaying 三个布尔，只在迁移时读一次。 */
 interface LegacyTaskbarDisplaySettings {
@@ -80,21 +111,26 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
     typeof input === 'number' && Number.isFinite(input)
       ? Math.round(Math.min(max, Math.max(min, input)))
       : fallback;
+  const playingDisplay: TaskbarPlayingDisplay = isPlayingDisplay(value.playingDisplay)
+    ? value.playingDisplay
+    : hasLegacyDisplay
+      ? legacyPlayingDisplay(legacy)
+      : defaults.playingDisplay;
+  const singleLine = typeof value.singleLine === 'boolean' ? value.singleLine : defaults.singleLine;
+  // 持久化字号按当前模式上限夹取，封面态或两行模式不保留超出滑杆上限的大字号；
+  // 单行生效时上限放开到 48，保证保存值、滑杆显示与渲染层 --font-size 三者一致。
+  const fontSizeMax = taskbarLyricFontSizeMax({ singleLine, playingDisplay });
   const normalized: TaskbarLyricSettings = {
     position: ['auto', 'left', 'middle', 'right'].includes(value.position ?? '')
       ? value.position!
       : defaults.position,
     maxWidth: number(value.maxWidth, defaults.maxWidth, 160, 800),
-    fontSize: number(value.fontSize, defaults.fontSize, 11, MAX_TASKBAR_LYRIC_FONT_SIZE),
+    fontSize: number(value.fontSize, defaults.fontSize, 11, fontSizeMax),
     fontFamily:
       typeof value.fontFamily === 'string' && value.fontFamily.trim()
         ? value.fontFamily.trim()
         : defaults.fontFamily,
-    playingDisplay: isPlayingDisplay(value.playingDisplay)
-      ? value.playingDisplay
-      : hasLegacyDisplay
-        ? legacyPlayingDisplay(legacy)
-        : defaults.playingDisplay,
+    playingDisplay,
     pausedDisplay: isPausedDisplay(value.pausedDisplay)
       ? value.pausedDisplay
       : hasLegacyDisplay
@@ -102,7 +138,7 @@ export function normalizeTaskbarLyricSettings(input: unknown = {}): TaskbarLyric
         : defaults.pausedDisplay,
     showTranslation:
       typeof value.showTranslation === 'boolean' ? value.showTranslation : defaults.showTranslation,
-    singleLine: typeof value.singleLine === 'boolean' ? value.singleLine : defaults.singleLine,
+    singleLine,
     wordByWord: typeof value.wordByWord === 'boolean' ? value.wordByWord : defaults.wordByWord,
   };
   return normalized;

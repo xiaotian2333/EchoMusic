@@ -46,6 +46,7 @@ const testLyricFilter = (text, enabled, pattern) => {
   }
 };
 
+const sharedTaskbar = loadTsModule('src/shared/taskbar.ts');
 const timelineMod = loadTsModule('src/renderer/composables/useLyricTimeline.ts');
 const lyricFilterMod = loadTsModule('src/renderer/utils/lyricFilter.ts', {
   '@/stores/lyric': { testLyricFilter },
@@ -165,18 +166,7 @@ function mountView(hookState) {
           isLyricLineFiltered: (line, cfg) => testLyricFilter(line?.text, cfg.enabled, cfg.pattern),
         };
       if (name === '@/utils/lyricSnap') return { resolveLyricSnapTargetMs: () => null };
-      if (name === '../../shared/taskbar')
-        return {
-          DEFAULT_TASKBAR_LYRIC_SETTINGS: {
-            playingDisplay: 'both',
-            pausedDisplay: 'both',
-            showTranslation: false,
-            singleLine: false,
-            wordByWord: false,
-            fontSize: 14,
-          },
-          normalizeTaskbarLyricSettings: (value) => value,
-        };
+      if (name === '../../shared/taskbar') return sharedTaskbar;
       if (name === '../../shared/themePalette')
         return {
           neutralThemePalette: () => ({ text: '#000', secondary: '#555', main: '#fff' }),
