@@ -195,7 +195,9 @@ import type {
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryGroupKeyItem,
   StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -1928,6 +1930,11 @@ contextBridge.exposeInMainWorld('electron', {
       ) as Promise<StorageResetResult>,
     getHistoryEntries: (payload?: StorageHistoryGetEntriesPayload) =>
       invokeWithPlainPayload<StorageHistoryEntry[]>('storage:history:get-entries', payload ?? {}),
+    getHistoryGroupKeys: (payload: StorageHistoryFindGroupKeysPayload) =>
+      invokeWithPlainPayload<StorageHistoryGroupKeyItem[]>(
+        'storage:history:find-group-keys',
+        payload,
+      ),
     recordHistoryPlay: (payload: StorageHistoryRecordPlayPayload) =>
       invokeWithPlainPayload<StorageHistoryEntry | null>('storage:history:record-play', payload),
     addHistoryListenTime: (payload: StorageHistoryAddListenTimePayload) =>

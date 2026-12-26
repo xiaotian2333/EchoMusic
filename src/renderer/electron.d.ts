@@ -184,7 +184,9 @@ import type {
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryGroupKeyItem,
   StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -820,6 +822,9 @@ export interface IElectronAPI {
     getHistoryEntries: (
       payload?: StorageHistoryGetEntriesPayload,
     ) => Promise<StorageHistoryEntry[]>;
+    getHistoryGroupKeys: (
+      payload: StorageHistoryFindGroupKeysPayload,
+    ) => Promise<StorageHistoryGroupKeyItem[]>;
     recordHistoryPlay: (
       payload: StorageHistoryRecordPlayPayload,
     ) => Promise<StorageHistoryEntry | null>;

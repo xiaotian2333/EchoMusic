@@ -36,16 +36,20 @@ const decimalText = (value) => {
   return /^\d+$/.test(text) && text.replace(/^0+/, '') ? text.replace(/^0+/, '') : '';
 };
 
-/** 与 lib.rs normalize_song_key / history_key_for_song 相同口径的内存 SQLite 桩 */
-const createSqliteLikeStorage = (seedRows = []) => {
+/** 与 lib.rs normalize_song_key / history_key_for_song / history_group_key 相同口径的内存 SQLite 桩 */
+const createSqliteLikeStorage = (seedRows = [], options = {}) => {
   const rows = new Map();
   const removedBatches = [];
+  const groupKeyQueries = [];
+  let getHistoryEntriesCalls = 0;
   const songKeyOf = (song) => {
-    const explicit = decimalText(song.song_id);
-    if (explicit) return `mx:${explicit}`;
-    const mix = String(song.mixSongId ?? '').trim();
-    if (mix && mix !== '0') return `mx:${mix}`;
-    if (song.hash) return `hash:${String(song.hash).toLowerCase()}`;
+    const path = String(song.local_path || song.localPath || '').trim();
+    if (path) return `path:${path}`;
+    // 私有插件源（pluginSource / metadata.plugin_source）与本地文件不进 mx: 曲库版本主键。
+    const catalog = historyStats.catalogCompletionId(song);
+    if (catalog) return `mx:${catalog}`;
+    if (song.hash) return `hash:${String(song.hash).trim().toLowerCase()}`;
+    if (song.fileId) return `file:${song.fileId}`;
     return `id:${song.id ?? ''}`;
   };
   const historyKeyOf = (song, playedAt) => {
@@ -72,21 +76,39 @@ const createSqliteLikeStorage = (seedRows = []) => {
     historyKey: row.historyKey,
   });
   for (const seed of seedRows) {
-    rows.set(`${seed.accountId}|${seed.songKey}`, { ...seed });
+    rows.set(`${seed.accountId}|${seed.songKey}`, structuredClone(seed));
   }
 
   return {
     rows,
     removedBatches,
+    groupKeyQueries,
+    get getHistoryEntriesCalls() {
+      return getHistoryEntriesCalls;
+    },
     async adoptHistoryLegacy() {
       return { ok: true };
     },
     async getHistoryEntries({ accountId, offset = 0, limit = 1000 }) {
+      getHistoryEntriesCalls += 1;
       return [...rows.values()]
         .filter((row) => row.accountId === accountId)
         .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
         .slice(offset, offset + limit)
         .map(project);
+    },
+    async getHistoryGroupKeys({ accountId, groups }) {
+      groupKeyQueries.push({ accountId, groups: [...groups] });
+      if (options.beforeGroupKeys) await options.beforeGroupKeys();
+      const wanted = new Set(groups);
+      return [...rows.values()]
+        .filter((row) => row.accountId === accountId)
+        .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
+        .map((row) => ({
+          group: cloudHistory.historyGroupKey(row.song, `local:${row.historyKey}`),
+          historyKey: row.historyKey,
+        }))
+        .filter((item) => wanted.has(item.group));
     },
     async getHistoryListenTotal() {
       return { ok: true, listenedMs: 0 };
@@ -204,7 +226,6 @@ const setup = (t, { storage, cloudPages = [] }) => {
     '@/stores/user': { useUserStore: () => user },
     '@/utils/cloudHistory': cloudHistory,
     '@/utils/userSession': userSession,
-    '../../shared/historyStats': historyStats,
   });
 
   const history = historyModule.useHistoryStore();
@@ -221,22 +242,24 @@ const cloudRow = (mxid, playedAtMs) => ({
   info: { name: `云端${mxid}`, singername: '歌手', hash: 'h'.repeat(32), timelen: 200000 },
 });
 
-test('插件显式 songId：按版本区分本地行、合并云端、按版本一次删净本地多行与云端墓碑', async (t) => {
+test('插件显式 songId：按版本区分本地行、合并云端，删除按 group 精确命中且不强并真实升级前旧行', async (t) => {
   const HASH = 'abcdef0123456789abcdef0123456789';
   const HASH_UPPER = HASH.toUpperCase();
+  const legacyHashGroup = `audio:${HASH}`;
   const cloudPlayedAt = 1_760_000_002_000;
 
-  // 预置一条升级前遗留的本地行：同为 song_id=123，但存储 song_key 是旧 hash 行、historyKey 不同。
+  // 真实的升级前遗留行：c76ddf0d 之前不写入 song_id，mixSongId 为 0，使用 hash song_key，
+  // 不会与新写入的 catalog:123 合并（用户已确认不做仅凭 id 的旧行强并，避免误并不同版本）。
   const storage = createSqliteLikeStorage([
     {
       accountId: '900001',
       songKey: `hash:${HASH}`,
-      song: { id: `cloud:${HASH}`, mixSongId: 0, song_id: '123', title: '版本123', hash: HASH },
+      song: { id: `cloud:${HASH}`, mixSongId: 0, title: '升级前无版本旧行', hash: HASH },
       lastPlayedAt: 1_760_000_000_000,
       playCount: 1,
       listenedMs: 0,
       source: 0,
-      historyKey: 'legacy123:1760000000000',
+      historyKey: '0:1760000000000',
     },
   ]);
   const { clockRef, history, online, recent, removeCalls } = setup(t, {
@@ -249,6 +272,7 @@ test('插件显式 songId：按版本区分本地行、合并云端、按版本�
       },
     ],
   });
+  await history.hydrate();
 
   // 插件按 Next 契约传自定义字符串 id + songId（MixSongID）+ hash，并在 plugin_data 放干扰编号。
   const rawA = {
@@ -281,31 +305,22 @@ test('插件显式 songId：按版本区分本地行、合并云端、按版本�
   const [stampedB] = stampPluginSongs('music-plugin', [rawB]);
   await history.recordPlay(stampedB, { source: 1 });
 
-  // 本地存储层应有 3 行（123 新行、123 旧别名行、456 独立版本行），但视图归并成 2 组。
+  // 本地存储 3 行：真实旧行（hash: 主键、无 song_id）+ 新行 mx:123 + mx:456。
   await history.addListenTime(stampedA, 1_000);
   await history.addListenTime(stampedB, 2_000);
   const versionRows = [...storage.rows.values()];
   assert.equal(versionRows.length, 3);
-  const listenedBySongId = new Map();
-  for (const row of versionRows) {
-    const key = row.song.song_id + ':' + row.historyKey;
-    listenedBySongId.set(key, row.listenedMs);
-  }
   assert.equal(
-    versionRows.filter((row) => row.song.song_id === '123').length,
-    2,
-    '升级前旧行与新行在存储中暂时并存',
+    versionRows.filter((row) => row.songKey === 'mx:123').length,
+    1,
+    '真实旧行没有 song_id，不会被误当作同版本 mx:123 行',
   );
+  assert.equal(versionRows.find((row) => row.songKey === 'mx:123')?.listenedMs, 1_000);
   assert.equal(
-    versionRows.find((row) => row.song.song_id === '456')?.listenedMs,
+    versionRows.find((row) => row.songKey === 'mx:456')?.listenedMs,
     2_000,
     '实听时长只累加到对应版本行，不串到同 hash 另一版本',
   );
-  assert.equal(
-    versionRows.find((row) => row.song.song_id === '123' && row.songKey === 'mx:123')?.listenedMs,
-    1_000,
-  );
-  assert.ok(listenedBySongId.size === 3);
 
   // 拉取云端历史（云端只有 mxid=123 与 789）。
   online.setCloudActive(true);
@@ -313,49 +328,66 @@ test('插件显式 songId：按版本区分本地行、合并云端、按版本�
   online.setCloudActive(false);
   assert.equal(online.cloud.records.length, 2);
 
+  await history.hydrate();
   const mergedBefore = cloudHistory.mergeRecentHistory(history.entries, online.cloud.records);
-  assert.equal(mergedBefore.length, 3, '本地123旧行+新行+云端123合并为一条，456一条，云端789一条');
+  assert.equal(
+    mergedBefore.length,
+    4,
+    '真实旧行单独成 audio:<hash> 组，不与 catalog:123 合并；另含 catalog:123、456、789',
+  );
+  assert.ok(mergedBefore.some((entry) => entry.group === legacyHashGroup));
   const target123 = mergedBefore.find((entry) => entry.group === 'catalog:123');
   assert.ok(target123);
-  assert.ok(
-    target123.localKeys.length >= 1,
-    '内存列表按版本收敛为一条；存储层完整 localKeys 由删除阶段并集收齐',
-  );
   assert.equal(target123.song.playCount, 1, '本机最新行 playCount 不被云端 pc=90 覆盖');
+  assert.ok(
+    !target123.localKeys.includes('0:1760000000000'),
+    '旧行 historyKey 不属于 catalog:123 组',
+  );
 
-  await recent.removeMany([historyStats.resolveSongId(target123.song)]);
+  const readsBeforeRemove = storage.getHistoryEntriesCalls;
+  await recent.removeMany([target123.group]);
   assert.equal(recent.deleting, false);
   assert.equal(recent.errorMessage, '');
   assert.deepEqual(removeCalls, [{ ids: [123], operatedAt: Math.floor(clockRef.value / 1000) }]);
   assert.equal(
-    storage.removedBatches.length,
-    1,
-    '同版本所有本地 historyKey 在一次删除中清理，不残留旧行',
+    storage.getHistoryEntriesCalls,
+    readsBeforeRemove,
+    '删除走按分组定向查询，不再全量拉取历史 payload',
   );
-  assert.equal(storage.removedBatches[0].length, 2);
-  assert.ok(storage.removedBatches[0].includes('legacy123:1760000000000'));
+  assert.equal(storage.groupKeyQueries.length, 1);
+  assert.deepEqual(storage.groupKeyQueries[0].groups, ['catalog:123']);
+  assert.equal(storage.removedBatches.length, 1);
+  assert.deepEqual(storage.removedBatches[0], target123.localKeys);
+  assert.ok(!storage.removedBatches[0].includes('0:1760000000000'), '旧行 historyKey 不被连带删除');
 
-  assert.deepEqual(
-    history.entries.map((entry) => entry.song.song_id),
-    ['456'],
-    '本地只剩版本456',
-  );
+  // 存储里旧行与 456 行保留；hydrate 后旧行仍以独立分组存在。
+  assert.ok(storage.rows.has(`900001|hash:${HASH}`), '真实旧行未被误删');
+  assert.ok(!storage.rows.has('900001|mx:123'), '目标 mx:123 行已删除');
+  await history.hydrate();
+  const afterDeleteMerged = cloudHistory.mergeRecentHistory(history.entries, online.cloud.records);
+  assert.ok(afterDeleteMerged.some((entry) => entry.group === legacyHashGroup));
+  assert.ok(afterDeleteMerged.some((entry) => entry.group === 'catalog:456'));
   assert.deepEqual(
     online.cloud.records.map((record) => record.id),
     ['789'],
-    '云端 mxid=123 墓碑确认后移除',
   );
-  const mergedAfter = cloudHistory.mergeRecentHistory(history.entries, online.cloud.records);
-  assert.equal(mergedAfter.length, 2);
-  assert.ok(mergedAfter.every((entry) => entry.group !== 'catalog:123'));
+
+  // 删除旧行所在 audio: 分组只删本地，不向云端发送墓碑。
+  const legacyGroupEntry = afterDeleteMerged.find((entry) => entry.group === legacyHashGroup);
+  assert.equal(legacyGroupEntry.songId, 0);
+  await recent.removeMany([legacyHashGroup]);
+  assert.equal(removeCalls.length, 1, '删除无曲库版本号的旧行分组不发云端墓碑');
+  assert.ok(!storage.rows.has(`900001|hash:${HASH}`));
 });
 
-test('私有插件源（pluginSource 非空）与本地文件只删本地，绝不向云端发送其版本号墓碑', async (t) => {
+test('私有插件源与曲库同号曲目 song_key 隔离，删除私有源分组绝不误删或墓碑化同号云端记录', async (t) => {
   const HASH_PRIVATE = '11111111111111111111111111111111';
+  const HASH_CATALOG = '22222222222222222222222222222222';
   const storage = createSqliteLikeStorage();
-  const { history, online, recent, removeCalls } = setup(t, {
+  // 云端 mxid=321 的播放时间故意晚于本地私有源：宽松按 id 匹配会优先命中云端 catalog:321。
+  const { clockRef, history, online, recent, removeCalls } = setup(t, {
     storage,
-    cloudPages: [{ songs: [], bp: '', has_more: false }],
+    cloudPages: [{ songs: [cloudRow(321, 1_760_000_099_000)], bp: '', has_more: false }],
   });
   await history.hydrate();
 
@@ -363,10 +395,10 @@ test('私有插件源（pluginSource 非空）与本地文件只删本地，绝�
     {
       id: 'fm-1',
       sourceId: 'fm-1',
-      songId: '555',
+      songId: '321',
       mixSongId: 0,
-      title: '私有电台曲目',
-      artist: '歌手',
+      title: '私有源曲目',
+      artist: '私有歌手',
       duration: 180,
       coverUrl: '',
       audioUrl: '',
@@ -374,16 +406,131 @@ test('私有插件源（pluginSource 非空）与本地文件只删本地，绝�
     },
   ]);
   assert.equal(privateTrack.pluginSource, 'music-plugin/fm-1');
-  assert.equal(privateTrack.song_id, '555');
+  assert.equal(privateTrack.song_id, '321');
 
+  // 先播同号曲库曲目，再播私有源：内存 entries 按 resolveSongId 置顶保留私有源，
+  // 而 SQLite 中两行因 song_key 不同各自独立存在。
+  await history.recordPlay(
+    {
+      id: '321',
+      mixSongId: 321,
+      song_id: '321',
+      title: '曲库同号曲目',
+      artist: '官方歌手',
+      duration: 200,
+      coverUrl: '',
+      audioUrl: '',
+      hash: HASH_CATALOG,
+    },
+    { source: 1 },
+  );
+  clockRef.value += 1_000;
   await history.recordPlay(privateTrack, { source: 1 });
-  const merged = cloudHistory.mergeRecentHistory(history.entries, online.cloud.records);
-  assert.equal(merged.length, 1);
-  assert.notEqual(merged[0].group, 'catalog:555', '私有插件源不按目录 catalog: 归组');
-  assert.equal(merged[0].songId, 0);
 
-  await recent.removeMany([historyStats.resolveSongId(merged[0].song)]);
-  assert.equal(removeCalls.length, 0, '私有插件源未触发任何云端删除请求');
-  assert.equal(history.entries.length, 0);
-  assert.equal(recent.removedVersion, 1);
+  const privateRow = [...storage.rows.values()].find(
+    (row) => row.song.pluginSource === 'music-plugin/fm-1',
+  );
+  const catalogRow = [...storage.rows.values()].find((row) => row.song.pluginSource === undefined);
+  assert.ok(privateRow && catalogRow, '私有源与曲库同号曲目各有独立存储行');
+  assert.notEqual(
+    privateRow.songKey,
+    catalogRow.songKey,
+    'song_key 不相同，不会互相覆盖 payload_json',
+  );
+  assert.notEqual(privateRow.songKey, 'mx:321', '私有源不进 mx: 曲库主键');
+  assert.equal(privateRow.song.title, '私有源曲目');
+  assert.equal(catalogRow.song.title, '曲库同号曲目');
+
+  online.setCloudActive(true);
+  await waitFor(() => online.cloud.loaded && !online.cloud.loading);
+  online.setCloudActive(false);
+
+  const merged = cloudHistory.mergeRecentHistory(history.entries, online.cloud.records);
+  const privateGroup = merged.find(
+    (entry) => entry.hasLocal && entry.song?.pluginSource === 'music-plugin/fm-1',
+  );
+  assert.ok(privateGroup, '合并列表存在独立的私有源分组');
+  assert.notEqual(privateGroup.group, 'catalog:321');
+  assert.equal(privateGroup.songId, 0);
+  assert.equal(historyStats.resolveSongId(privateGroup.song), '321');
+  assert.equal(merged[0].group, 'catalog:321', '云端记录更新，catalog:321 排在私有源分组前面');
+
+  const hasSongKey = (songKey) => [...storage.rows.values()].some((row) => row.songKey === songKey);
+
+  // 传旧式 id（'321'）不会匹配任何分组，直接无事发生。
+  await recent.removeMany(['321']);
+  assert.equal(removeCalls.length, 0);
+  assert.equal(storage.removedBatches.length, 0);
+  assert.ok(hasSongKey(privateRow.songKey));
+
+  // 传私有源分组 group：只删私有源本地行，不触碰 catalog:321 本地行、云端记录与云端墓碑。
+  await recent.removeMany([privateGroup.group]);
+  assert.equal(recent.deleting, false);
+  assert.equal(recent.errorMessage, '');
+  assert.equal(removeCalls.length, 0, '私有插件源绝不触发云端删除请求');
+  assert.deepEqual(
+    online.cloud.records.map((record) => record.id),
+    ['321'],
+    '云端 mxid=321 未被移除',
+  );
+  assert.ok(!hasSongKey(privateRow.songKey), '私有源本地行已删除');
+  assert.ok(hasSongKey(catalogRow.songKey), '同号曲库本地行保留');
+  assert.equal(catalogRow.song.title, '曲库同号曲目');
+});
+
+test('removeMany 进入即置忙：定向查询等待期间第二次删除请求被忽略且不覆盖第一次', async (t) => {
+  const HASH_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const HASH_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  let releaseQuery;
+  let signalQueryStarted;
+  const queryStarted = new Promise((resolve) => {
+    signalQueryStarted = resolve;
+  });
+  const storage = createSqliteLikeStorage([], {
+    beforeGroupKeys: async () => {
+      signalQueryStarted();
+      await new Promise((resolve) => {
+        releaseQuery = resolve;
+      });
+    },
+  });
+  const { history, recent, removeCalls } = setup(t, {
+    storage,
+    cloudPages: [
+      {
+        songs: [cloudRow(123, 1_760_000_000_000), cloudRow(456, 1_760_000_000_000)],
+        bp: '',
+        has_more: false,
+      },
+    ],
+  });
+  await history.hydrate();
+  await history.recordPlay(
+    { id: '123', mixSongId: 123, hash: HASH_A, title: '曲库123' },
+    { source: 1 },
+  );
+  await history.recordPlay(
+    { id: '456', mixSongId: 456, hash: HASH_B, title: '曲库456' },
+    { source: 1 },
+  );
+
+  const first = recent.removeMany(['catalog:123']);
+  assert.equal(recent.deleting, true, 'buildTargets 异步等待前 deleting 已立即为 true');
+  await queryStarted;
+
+  await recent.removeMany(['catalog:456']);
+  releaseQuery();
+  await first;
+
+  assert.equal(recent.deleting, false);
+  assert.deepEqual(
+    removeCalls.map((call) => call.ids),
+    [[123]],
+    '第二次调用未删除 456，也未覆盖第一次目标',
+  );
+  assert.equal(storage.groupKeyQueries.length, 1, '第二次调用未发起新的分组查询');
+  assert.deepEqual(
+    [...storage.rows.values()].map((row) => row.song.mixSongId),
+    [456],
+  );
 });

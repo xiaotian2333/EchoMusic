@@ -183,6 +183,17 @@ export interface StorageHistoryListenTotalResult {
   listenedMs: number;
 }
 
+export interface StorageHistoryFindGroupKeysPayload {
+  accountId?: StorageAccountId;
+  /** 合并历史分组键（catalog:/audio:/file:/identity:），只回传这些分组的本地 historyKey */
+  groups: string[];
+}
+
+export interface StorageHistoryGroupKeyItem {
+  group: string;
+  historyKey: string;
+}
+
 export interface StorageHistoryRemoveEntriesPayload {
   accountId?: StorageAccountId;
   historyKeys: string[];

@@ -259,7 +259,7 @@ test('single removal confirms in dialog and goes through merged removal store', 
   assert.equal(f.view.showSingleRemoveDialog.value, true);
   assert.match(f.view.singleRemoveDescription.value, /云端/);
   await f.view.confirmSingleRemove();
-  assert.deepEqual(f.recentCalls, [['removeMany', ['1']]]);
+  assert.deepEqual(f.recentCalls, [['removeMany', ['catalog:1']]]);
 });
 
 test('single removal failure shows error in dialog and retries the pending batch', async (t) => {
@@ -271,7 +271,7 @@ test('single removal failure shows error in dialog and retries the pending batch
   await f.view.confirmSingleRemove();
   assert.equal(f.view.singleRemoveDescription.value, '删除被拒绝');
   await f.view.confirmSingleRemove();
-  assert.deepEqual(f.recentCalls, [['removeMany', ['1']], ['retryDeletion']]);
+  assert.deepEqual(f.recentCalls, [['removeMany', ['catalog:1']], ['retryDeletion']]);
 });
 
 test('single removal copy only mentions cloud when cloud sync will actually happen', async (t) => {

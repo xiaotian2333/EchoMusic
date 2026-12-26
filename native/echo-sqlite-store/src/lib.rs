@@ -651,8 +651,8 @@ fn positive_decimal_text(value: &str) -> Option<String> {
     }
 }
 
-/// 曲库 MixSongID 版本标识（对齐 TS songVersionId）：song_id → metadata.cloud_source.song_id → 非零 mixSongId。
-/// 未携带有效 MixSongID 时返回 None，交由 hash/fileId/id 兜底。
+/// 曲库版本标识（对齐 TS songVersionId）：song_id → metadata.cloud_source.song_id → 正十进制 mixSongId → 正十进制 id。
+/// 仅接受十进制正整数（剔除前导零），非数字 mixSongId 不进入 mx: 命名空间。
 fn song_version_key_id(map: &Map<String, Value>) -> Option<String> {
     if let Some(explicit) =
         optional_string_prop(map, "song_id").and_then(|value| positive_decimal_text(&value))
@@ -670,13 +670,29 @@ fn song_version_key_id(map: &Map<String, Value>) -> Option<String> {
     if cloud_id.is_some() {
         return cloud_id;
     }
-    optional_string_prop(map, "mixSongId").and_then(|value| {
-        if value == "0" {
-            None
-        } else {
-            Some(positive_decimal_text(&value).unwrap_or(value))
+    if let Some(mix_id) =
+        optional_string_prop(map, "mixSongId").and_then(|value| positive_decimal_text(&value))
+    {
+        return Some(mix_id);
+    }
+    optional_string_prop(map, "id").and_then(|value| positive_decimal_text(&value))
+}
+
+/// 目录补全标识（对齐 TS catalogCompletionId）：私有插件源与本地文件不对应公开曲库条目。
+fn catalog_completion_key_id(map: &Map<String, Value>) -> Option<String> {
+    let non_empty_str = |value: Option<&Value>| matches!(value, Some(Value::String(text)) if !text.trim().is_empty());
+    if non_empty_str(map.get("pluginSource")) {
+        return None;
+    }
+    if let Some(meta) = map.get("metadata").and_then(Value::as_object) {
+        if non_empty_str(meta.get("plugin_source")) {
+            return None;
         }
-    })
+    }
+    if non_empty_str(map.get("local_path")) || non_empty_str(map.get("localPath")) {
+        return None;
+    }
+    song_version_key_id(map)
 }
 
 fn normalize_song_key(song: &Value) -> String {
@@ -687,7 +703,9 @@ fn normalize_song_key(song: &Value) -> String {
     if let Some(path) = local_path {
         return format!("path:{path}");
     }
-    if let Some(version_id) = song_version_key_id(&map) {
+    // 私有插件源不走 mx: 曲库版本主键（见 catalog_completion_key_id），
+    // 避免与曲库同号 MixSongID 共用 songs 主键互相覆盖 payload_json 或串改队列恢复内容。
+    if let Some(version_id) = catalog_completion_key_id(&map) {
         return format!("mx:{version_id}");
     }
 
@@ -1809,6 +1827,73 @@ pub fn history_get_listen_total(payload_json: Option<String>) -> NativeResult<St
     })
 }
 
+/// 与 TS historyGroupKey（本机行口径）保持一致的分组键：
+/// catalog:<曲库版本号> → audio:<hash> → file:<路径> → identity:<id 或回退键>。
+fn history_group_key(song: &Value, fallback_id: &str) -> String {
+    let map = song.as_object().cloned().unwrap_or_default();
+    if let Some(catalog) = catalog_completion_key_id(&map) {
+        return format!("catalog:{catalog}");
+    }
+    let hash = optional_string_prop(&map, "hash")
+        .unwrap_or_default()
+        .to_lowercase();
+    if !hash.is_empty() {
+        return format!("audio:{hash}");
+    }
+    if let Some(path) =
+        optional_string_prop(&map, "local_path").or_else(|| optional_string_prop(&map, "localPath"))
+    {
+        return format!("file:{path}");
+    }
+    let id = map.get("id").and_then(json_string).unwrap_or_default();
+    if !id.is_empty() {
+        format!("identity:{id}")
+    } else {
+        format!("identity:{fallback_id}")
+    }
+}
+
+/// 按分组键定向查询历史 historyKey：在存储进程内筛行，只回传命中分组的键，
+/// 避免删除时经 IPC 全量拉取带完整 payload_json 的历史列表。
+#[napi]
+pub fn history_find_group_keys(payload_json: String) -> NativeResult<String> {
+    let payload = parse_payload(&payload_json)?;
+    let account = account_from_payload(&payload);
+    let groups = array_strings(payload.get("groups"));
+    let requested: std::collections::HashSet<&str> = groups.iter().map(String::as_str).collect();
+    if requested.is_empty() {
+        return map_json(serde_json::to_string(&Vec::<Value>::new()));
+    }
+
+    with_connection(|connection| {
+        let mut stmt = map_sql(connection.prepare(
+            r#"
+            SELECT play_history.history_key, songs.payload_json
+            FROM play_history
+            INNER JOIN songs ON songs.song_key = play_history.song_key
+            WHERE play_history.account_id = ?
+            ORDER BY play_history.last_played_at DESC
+            "#,
+        ))?;
+        let rows = map_sql(stmt.query_map(params![account.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }))?;
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let (history_key, payload_text) = map_sql(row)?;
+            let song = parse_json_fallback(&payload_text, json!({}));
+            let group = history_group_key(&song, &format!("local:{history_key}"));
+            if requested.contains(group.as_str())
+                && seen.insert((group.clone(), history_key.clone()))
+            {
+                items.push(json!({ "group": group, "historyKey": history_key }));
+            }
+        }
+        map_json(serde_json::to_string(&items))
+    })
+}
+
 #[napi]
 pub fn history_remove_entries(payload_json: String) -> NativeResult<String> {
     let payload = parse_payload(&payload_json)?;
@@ -2907,6 +2992,185 @@ mod tests {
             Some(big_version),
             "超过 2^53 的版本号字符串必须原样往返",
         );
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn private_plugin_source_song_key_never_collides_with_catalog_version() {
+        let _guard = test_db_lock();
+        // 纯函数口径：私有源（pluginSource 或 metadata.plugin_source）不进 mx:，数字 id 兜底对齐 TS。
+        let catalog = json!({ "id": "555", "mixSongId": 555, "hash": "CAT555" });
+        assert_eq!(super::normalize_song_key(&catalog), "mx:555");
+        let private_song_id = json!({
+            "id": "music-plugin:fm-1", "song_id": "555", "mixSongId": 0,
+            "pluginSource": "music-plugin/fm-1", "hash": "PRIV-HASH",
+        });
+        assert_eq!(
+            super::normalize_song_key(&private_song_id),
+            "hash:priv-hash"
+        );
+        let private_meta = json!({
+            "id": "321", "mixSongId": "555", "metadata": { "plugin_source": "music-plugin/fm" },
+        });
+        assert_eq!(super::normalize_song_key(&private_meta), "id:321");
+        assert_eq!(
+            super::normalize_song_key(&json!({ "mixSongId": "abc", "id": "321", "hash": "H" })),
+            "mx:321",
+            "非十进制 mixSongId 不落 mx:，按 TS songVersionId 回退十进制 id",
+        );
+        assert_eq!(
+            super::normalize_song_key(
+                &json!({ "mixSongId": "abc", "id": "kugou:abc", "hash": "ABCD" })
+            ),
+            "hash:abcd",
+        );
+
+        let root = temp_db_root("private-song-key-isolation");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        let private_play = json!({
+            "accountId": "42", "song": private_song_id, "playedAt": 1_000, "maxEntries": 1000,
+        })
+        .to_string();
+        history_record_play(private_play).expect("record private play");
+        let catalog_song = json!({
+            "id": "555", "mixSongId": 555, "song_id": "555", "hash": "CAT-HASH",
+            "title": "曲库同号歌曲", "artist": "官方歌手", "duration": 180,
+        });
+        history_record_play(
+            json!({ "accountId": "42", "song": catalog_song, "playedAt": 2_000, "maxEntries": 1000 })
+                .to_string(),
+        )
+        .expect("record catalog play");
+
+        let entries = history_entries_for("42");
+        let list = entries.as_array().expect("entries array");
+        assert_eq!(
+            list.len(),
+            2,
+            "私有源与曲库同号曲目不得共用 play_history 行"
+        );
+        let private_row = list
+            .iter()
+            .find(|row| row["song"]["pluginSource"].as_str() == Some("music-plugin/fm-1"))
+            .expect("私有源行保留 pluginSource");
+        assert_eq!(private_row["playCount"].as_i64(), Some(1));
+
+        // 队列同时含两首：重启读取（重新从 songs 表 hydrate）后各自保留 payload，不互相覆盖。
+        playback_replace_queue(
+            json!({
+                "queue": { "id": "q:isolate", "title": "隔离测试", "songs": [private_song_id, catalog_song] },
+                "activeQueueId": "q:isolate",
+                "lastNonFmQueueId": "q:isolate",
+            })
+            .to_string(),
+        )
+        .expect("replace queue with both songs");
+        let snapshot: Value =
+            serde_json::from_str(&playback_get_snapshot(Some(true)).expect("read snapshot"))
+                .expect("snapshot json");
+        let queue = snapshot["queues"]
+            .as_array()
+            .expect("queues")
+            .iter()
+            .find(|item| item["id"].as_str() == Some("q:isolate"))
+            .expect("queue q:isolate");
+        let songs = queue["songs"].as_array().expect("queue songs");
+        assert_eq!(songs.len(), 2);
+        assert_eq!(
+            songs[0]["pluginSource"].as_str(),
+            Some("music-plugin/fm-1"),
+            "私有源曲目队列恢复后仍保留 pluginSource 与自身 payload",
+        );
+        assert_ne!(
+            songs[0]["title"], songs[1]["title"],
+            "两首曲目的 payload_json 不得互相覆盖",
+        );
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_find_group_keys_returns_only_matching_group_keys() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-find-group-keys");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        // 曲库 123 行（history_key 前缀 123）与私有源 321 行（history_key 前缀恰为 321，但分组是 audio:priv321）。
+        history_record_play(
+            json!({
+                "accountId": "42",
+                "song": { "id": "123", "mixSongId": 123, "song_id": "123", "hash": "H123", "title": "曲库123" },
+                "playedAt": 1_000, "maxEntries": 1000,
+            })
+            .to_string(),
+        )
+        .expect("record catalog 123");
+        history_record_play(
+            json!({
+                "accountId": "42",
+                "song": {
+                    "id": "p:321", "song_id": "321", "hash": "PRIV321",
+                    "pluginSource": "p/src", "title": "私有321",
+                },
+                "playedAt": 2_000, "maxEntries": 1000,
+            })
+            .to_string(),
+        )
+        .expect("record private 321");
+
+        // 直接在 SQLite 内构造两行 song_key 非 mx:321 但 payload 含 song_id=321 的残留行，
+        // 验证查询按分组键（payload 口径）而非 song_key 或 history_key 前缀匹配，同组残留行一次收齐。
+        super::with_connection_mut(|connection| {
+            let tx = connection.transaction().map_err(|e| super::err(format!("{e}")))?;
+            for (song_key, history_key, played_at, hash) in [
+                ("hash:legacy-321", "legacy-321:500", 500_i64, "H321-LEGACY"),
+                ("id:legacy-321-b", "legacy-321-b:700", 700_i64, "H321-LEGACY-B"),
+            ] {
+                let legacy_payload = json!({
+                    "id": format!("legacy-{played_at}"), "song_id": "321", "hash": hash, "title": "旧别名行",
+                });
+                tx.execute(
+                    "INSERT OR REPLACE INTO songs (song_key, source_id, hash, title, artist, album, cover_url, duration, payload_json, updated_at) VALUES (?1, NULL, ?2, '旧别名行', '', '', '', 0, ?3, 500)",
+                    rusqlite::params![song_key, hash, legacy_payload.to_string()],
+                )
+                .map_err(|e| super::err(format!("{e}")))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO play_history (account_id, song_key, history_key, last_played_at, play_count) VALUES ('42', ?1, ?2, ?3, 3)",
+                    rusqlite::params![song_key, history_key, played_at],
+                )
+                .map_err(|e| super::err(format!("{e}")))?;
+            }
+            tx.commit().map_err(|e| super::err(format!("{e}")))?;
+            Ok(())
+        })
+        .expect("insert legacy alias rows");
+
+        let result: Value = serde_json::from_str(
+            &super::history_find_group_keys(
+                json!({ "accountId": "42", "groups": ["catalog:321"] }).to_string(),
+            )
+            .expect("find group keys"),
+        )
+        .expect("parse result");
+        let items = result.as_array().expect("result array");
+        let mut keys: Vec<&str> = items
+            .iter()
+            .map(|item| item["historyKey"].as_str().unwrap_or(""))
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["legacy-321-b:700", "legacy-321:500"],
+            "只返回 catalog:321 分组的 historyKey（含旧 song_key 残留行），不混入前缀同为 321 的私有源",
+        );
+        assert!(items.iter().all(|item| item["group"] == "catalog:321"));
+        assert!(items.iter().all(|item| item.get("song").is_none()));
 
         close();
         fs::remove_dir_all(root).expect("cleanup test directory");
