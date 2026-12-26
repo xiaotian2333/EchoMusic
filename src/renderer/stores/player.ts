@@ -279,7 +279,9 @@ export const usePlayerStore = defineStore(
       }
       if (event === 'trackchange' || event === 'ended' || event === 'error') {
         void listeningTimeManager.flush(event === 'ended' ? '完整播放' : '中断播放');
-        localListenHistory.flush();
+        // 切歌必须同时结算并丢弃旧曲累计上下文，避免新曲时长记到旧曲对象/旧分组上
+        if (event === 'trackchange') localListenHistory.trackChanged();
+        else localListenHistory.flush();
       }
       playerEvents.emit(event, getPlayerEventPayload(event, extra));
     };

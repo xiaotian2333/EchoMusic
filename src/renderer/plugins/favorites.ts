@@ -1,5 +1,6 @@
 import { ref, type Ref } from 'vue';
 import type { Song } from '@/models/song';
+import { positiveDecimalText } from '../../shared/historyStats';
 
 /**
  * 插件自定义曲目收藏注册表。
@@ -139,30 +140,18 @@ export interface PluginFavoriteExtensions {
   reset: () => void;
 }
 
-/** 把插件声明的正整数（字符串或整数 number）规范为无前导零十进制串；非正整数返回 '' */
-const positiveDecimalText = (value: unknown): string => {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) && Number.isInteger(value) && value > 0 ? String(value) : '';
-  }
-  if (typeof value !== 'string') return '';
-  const text = value.trim();
-  if (!/^\d+$/.test(text)) return '';
-  return text.replace(/^0+/, '');
-};
-
 /**
- * 插件顶层 `songId` 按 Next 契约表示 MixSongID（曲目版本号），入队时显式落到内部 `song_id`
- * 供最近播放按版本合并与云端删除使用：
- * - 已显式传入 `song_id`（含 '0'）时保留，交由 songVersionId 按 '0' 回退规则处理；
- * - `mixSongId` 已是有效 MixSongID 时不另写 `song_id`，避免把宿主 mapper 写入 `songId` 的
- *   audio_id 误当成 MixSongID；
- * - 不把插件私有 `id`、`sourceId` 或 `plugin_data` 内的编号塞进 `song_id`。
+ * 插件入参顶层 `songId` 语义不保证是 MixSongID（宿主 mapper 可能写入 audio_id），
+ * 入队盖章不再把它转写为 `song_id`：
+ * - 仅当插件显式传入 `song_id`（含 '0'）时保留，正值十进制做去前导零规范化，
+ *   其余原样保留交由 songVersionId 按 '0'/非法值回退规则处理；
+ * - 需要按曲库版本归并最近播放/云端历史时，插件应显式传十进制 `song_id`
+ *  （最高优先级，支持超 2^53 的十进制字符串）或有效 `mixSongId`（songVersionId 原生读取）；
+ * - 不把宿主 `songId`、插件私有 `id`/`sourceId` 或 `plugin_data` 内的编号塞进 `song_id`。
  */
 const songVersionPatch = (song: Song): Pick<Song, 'song_id'> | Record<string, never> => {
-  if (song.song_id !== undefined && song.song_id !== null) return { song_id: song.song_id };
-  if (positiveDecimalText(song.mixSongId)) return {};
-  const explicit = positiveDecimalText(song.songId);
-  return explicit ? { song_id: explicit } : {};
+  if (song.song_id === undefined || song.song_id === null) return {};
+  return { song_id: positiveDecimalText(song.song_id) || song.song_id };
 };
 
 const stampSingle = (pluginId: string, song: Song): Song => {

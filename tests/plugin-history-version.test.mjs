@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as pinia from 'pinia';
 import * as vue from 'vue';
-import { stampPluginSongs } from '../src/renderer/plugins/favorites.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const compile = (path, dependencies = {}) => {
@@ -22,6 +21,11 @@ const compile = (path, dependencies = {}) => {
 };
 
 const historyStats = compile('../src/shared/historyStats.ts');
+// favorites.ts 现在运行时依赖 shared/historyStats 的 positiveDecimalText，不能再被 Node 直接 ESM 加载（无扩展名导入）
+const { stampPluginSongs } = compile('../src/renderer/plugins/favorites.ts', {
+  vue,
+  '../../shared/historyStats': historyStats,
+});
 const embeddedMetadata = compile('../src/shared/embeddedMetadata.ts');
 const searchHighlight = compile('../src/shared/searchHighlight.ts');
 const historyLimits = compile('../src/renderer/utils/historyLimits.ts');
@@ -242,7 +246,7 @@ const cloudRow = (mxid, playedAtMs) => ({
   info: { name: `云端${mxid}`, singername: '歌手', hash: 'h'.repeat(32), timelen: 200000 },
 });
 
-test('插件显式 songId：按版本区分本地行、合并云端，删除按 group 精确命中且不强并真实升级前旧行', async (t) => {
+test('插件显式 song_id：按版本区分本地行、合并云端，删除按 group 精确命中且不强并真实升级前旧行', async (t) => {
   const HASH = 'abcdef0123456789abcdef0123456789';
   const HASH_UPPER = HASH.toUpperCase();
   const legacyHashGroup = `audio:${HASH}`;
@@ -274,10 +278,11 @@ test('插件显式 songId：按版本区分本地行、合并云端，删除按 
   });
   await history.hydrate();
 
-  // 插件按 Next 契约传自定义字符串 id + songId（MixSongID）+ hash，并在 plugin_data 放干扰编号。
+  // 插件传自定义字符串 id + 显式 song_id（MixSongID）+ hash，并在 plugin_data 放干扰编号。
   const rawA = {
     id: `kugou:${HASH}`,
-    songId: '123',
+    song_id: '123',
+    songId: '999888',
     mixSongId: 0,
     title: '版本123',
     artist: '歌手',
@@ -289,20 +294,20 @@ test('插件显式 songId：按版本区分本地行、合并云端，删除按 
   };
   const [stampedA] = stampPluginSongs('music-plugin', [rawA]);
   assert.equal(stampedA.song_id, '123');
-  assert.equal(rawA.song_id, undefined, '插件传入对象不被原地修改');
+  assert.equal(stampedA.songId, '999888', '宿主 songId 原样保留，不被当作 MixSongID 转写');
 
   await history.recordPlay(stampedA, { source: 1 });
   clockRef.value += 2_000;
   const rawB = {
     ...rawA,
     id: `other:${HASH}`,
-    songId: '456',
-    song_id: undefined,
+    song_id: '456',
+    songId: '777666',
     title: '版本456',
     hash: HASH,
   };
-  delete rawB.song_id;
   const [stampedB] = stampPluginSongs('music-plugin', [rawB]);
+  assert.equal(stampedB.song_id, '456');
   await history.recordPlay(stampedB, { source: 1 });
 
   // 本地存储 3 行：真实旧行（hash: 主键、无 song_id）+ 新行 mx:123 + mx:456。
@@ -395,7 +400,8 @@ test('私有插件源与曲库同号曲目 song_key 隔离，删除私有源分�
     {
       id: 'fm-1',
       sourceId: 'fm-1',
-      songId: '321',
+      song_id: '321',
+      songId: '888777',
       mixSongId: 0,
       title: '私有源曲目',
       artist: '私有歌手',
@@ -408,8 +414,8 @@ test('私有插件源与曲库同号曲目 song_key 隔离，删除私有源分�
   assert.equal(privateTrack.pluginSource, 'music-plugin/fm-1');
   assert.equal(privateTrack.song_id, '321');
 
-  // 先播同号曲库曲目，再播私有源：内存 entries 按 resolveSongId 置顶保留私有源，
-  // 而 SQLite 中两行因 song_key 不同各自独立存在。
+  // 先播同号曲库曲目，再播私有源：内存 entries 按历史分组键各自保留（catalog:321 与私有源分组互不顶掉），
+  // SQLite 中两行因 song_key 不同也各自独立存在。
   await history.recordPlay(
     {
       id: '321',
@@ -426,6 +432,17 @@ test('私有插件源与曲库同号曲目 song_key 隔离，删除私有源分�
   );
   clockRef.value += 1_000;
   await history.recordPlay(privateTrack, { source: 1 });
+  assert.equal(history.entries.length, 2, '私有源与同号曲库曲目在内存条目中并存');
+  assert.ok(
+    history.entries.some((entry) => entry.song.pluginSource === 'music-plugin/fm-1'),
+    '私有源条目保留',
+  );
+  assert.ok(
+    history.entries.some(
+      (entry) => entry.song.pluginSource === undefined && entry.song.title === '曲库同号曲目',
+    ),
+    '同号曲库条目未被私有源顶掉',
+  );
 
   const privateRow = [...storage.rows.values()].find(
     (row) => row.song.pluginSource === 'music-plugin/fm-1',
@@ -476,6 +493,73 @@ test('私有插件源与曲库同号曲目 song_key 隔离，删除私有源分�
   assert.ok(!hasSongKey(privateRow.songKey), '私有源本地行已删除');
   assert.ok(hasSongKey(catalogRow.songKey), '同号曲库本地行保留');
   assert.equal(catalogRow.song.title, '曲库同号曲目');
+});
+
+test('私有源与曲库同号曲目的内存条目独立：重播只更新置顶曲库条目，实听时长互不串写', async (t) => {
+  const HASH_PRIVATE = '33333333333333333333333333333333';
+  const HASH_CATALOG = '44444444444444444444444444444444';
+  const storage = createSqliteLikeStorage();
+  const { clockRef, history } = setup(t, { storage });
+  await history.hydrate();
+
+  const [privateTrack] = stampPluginSongs('music-plugin', [
+    {
+      id: 'fm-2',
+      sourceId: 'fm-2',
+      song_id: '321',
+      songId: '888777',
+      mixSongId: 0,
+      title: '私有源曲目',
+      artist: '私有歌手',
+      duration: 180,
+      coverUrl: '',
+      audioUrl: '',
+      hash: HASH_PRIVATE,
+    },
+  ]);
+  const catalogSong = {
+    id: '321',
+    mixSongId: 321,
+    song_id: '321',
+    title: '曲库同号曲目',
+    artist: '官方歌手',
+    duration: 200,
+    coverUrl: '',
+    audioUrl: '',
+    hash: HASH_CATALOG,
+  };
+
+  await history.recordPlay(catalogSong, { source: 1 });
+  clockRef.value += 1_000;
+  await history.recordPlay(privateTrack, { source: 1 });
+  assert.deepEqual(
+    history.entries.map((entry) => entry.song.title),
+    ['私有源曲目', '曲库同号曲目'],
+  );
+
+  // 同号曲目各加各的实听时长：按分组键命中各自内存条目。
+  await history.addListenTime(catalogSong, 1_000);
+  await history.addListenTime(privateTrack, 2_500);
+  const findCatalog = () => history.entries.find((entry) => entry.song.pluginSource === undefined);
+  const findPrivate = () =>
+    history.entries.find((entry) => entry.song.pluginSource === 'music-plugin/fm-2');
+  assert.equal(findCatalog()?.listenedMs, 1_000);
+  assert.equal(findPrivate()?.listenedMs, 2_500);
+
+  // 重播曲库曲目：退场动画后仅曲库条目置顶并累加播放次数，私有源条目保持原位与时长。
+  clockRef.value += 1_000;
+  await history.recordPlay(catalogSong, { source: 1 });
+  await waitFor(
+    () =>
+      history.entries[0]?.song.title === '曲库同号曲目' &&
+      history.entries[0]?.playCount === 2 &&
+      history.entries.length === 2,
+  );
+  assert.equal(history.entries[0].song.pluginSource, undefined);
+  assert.equal(history.entries[0].listenedMs, 1_000, '曲库条目实听时长独立累计');
+  assert.equal(history.entries[1].song.title, '私有源曲目', '私有源条目未被曲库重播顶掉');
+  assert.equal(history.entries[1].listenedMs, 2_500, '私有源条目实听时长未被串写');
+  assert.equal(history.entries[1].playCount, 1);
 });
 
 test('removeMany 进入即置忙：定向查询等待期间第二次删除请求被忽略且不覆盖第一次', async (t) => {

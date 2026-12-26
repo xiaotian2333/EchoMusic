@@ -594,7 +594,7 @@ const resolveSongGroupKey = (song: Song): string => {
         historyKey !== '' &&
         (entry.song as { historyKey?: string }).historyKey === historyKey),
   );
-  return direct?.group ?? historyGroupKey(song);
+  return direct?.group ?? historyGroupKey(song, resolveSongId(song));
 };
 
 const handleBatchRemove = async (selected: Song[]) => {
