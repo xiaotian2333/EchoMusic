@@ -936,3 +936,24 @@ test('a removed song share enriches identity from lyrics and album songs', async
   assert.equal(replacements[0].query.album, '我想和你好好的 电影原声带');
   assert.equal(replacements[0].query.albumId, '528463');
 });
+
+test('query.type 白名单校验：非法值、空值回退 music，合法 playlist/album 保留', async (t) => {
+  for (const invalid of ['foo', 'Music', '', ' music', 'album;drop']) {
+    const f = fixture(t, { type: invalid });
+    assert.equal(f.view.type, 'music', `非法 type=${JSON.stringify(invalid)} 应回退 music`);
+    assert.equal(f.view.isMusicType.value, true);
+    await f.view.fetchComments(true);
+  }
+  const missing = fixture(t, { type: undefined });
+  assert.equal(missing.view.type, 'music');
+  const nullType = fixture(t, { type: null });
+  assert.equal(nullType.view.type, 'music');
+  const arrayInvalid = fixture(t, { type: ['foo'] });
+  assert.equal(arrayInvalid.view.type, 'music');
+
+  for (const valid of ['music', 'playlist', 'album']) {
+    const f = fixture(t, { type: valid });
+    assert.equal(f.view.type, valid);
+    assert.equal(f.view.isMusicType.value, valid === 'music');
+  }
+});

@@ -77,11 +77,12 @@ const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
 const userStore = useUserStore();
 const id = route.params.id as string;
-// SongDetail 只服务 song-detail 与 song-comments 两个单曲路由：query.type 省略或为空串时默认按单曲处理，
-// 避免空串绕过兜底值、或让 song-detail 不带 type 时误走专辑评论分支（与插件导航文档契约一致）。
+// SongDetail 只服务 song-detail 与 song-comments 两个单曲路由：query.type 省略、为空串或非法值时
+// 一律回退单曲 music（白名单校验），避免插件传入 ?type=foo 时落到专辑评论分支。
 const isCommentsRoute = route.name === 'song-comments';
 const queryType = Array.isArray(route.query.type) ? route.query.type[0] : route.query.type;
-const type = (queryType || 'music') as 'music' | 'playlist' | 'album';
+const type: 'music' | 'playlist' | 'album' =
+  queryType === 'music' || queryType === 'playlist' || queryType === 'album' ? queryType : 'music';
 
 const detailSong = ref<Song | null>(null);
 const showPlaylistDialog = ref(false);
