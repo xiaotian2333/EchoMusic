@@ -4,9 +4,12 @@ import type {
   EchoPluginDescriptor,
   PluginDspInstallErrorCode,
   PluginInstallDspEngineResult,
-  PluginUninstallDspEngines,
+  PluginUninstallPreviewOptions,
 } from '../../shared/plugins';
-import { PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE } from '../../shared/plugins';
+import {
+  PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE,
+  PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE,
+} from '../../shared/plugins';
 import type { DspProviderRecord } from '../../shared/audio';
 import { getKvStorage } from '../storage/kv';
 import { showMessageBoxSafely } from '../ipc/dialogHost';
@@ -395,19 +398,27 @@ export const createPluginDspEngineApi = (deps: PluginDspEngineApiDeps) => {
     }
   };
 
-  const getUninstallEngines = async (pluginIdRaw: string): Promise<PluginUninstallDspEngines> => {
+  /** 卸载确认框初始选项：仅作打开弹窗时的默认值，实际删除以用户确认的入参为准。 */
+  const getUninstallOptions = async (
+    pluginIdRaw: string,
+  ): Promise<PluginUninstallPreviewOptions> => {
     const plugin = deps.findPlugin(normalizePluginId(pluginIdRaw));
-    if (!plugin) return { names: [], checked: false };
+    if (!plugin) return { removeData: false, engineNames: [], removeEngines: false };
     const records = await listProviders();
     const exclusiveIds = new Set(getExclusiveDspProviderIds(records, plugin.id));
-    const names = records
+    const engineNames = records
       .filter((record) => exclusiveIds.has(record.providerId))
       .map((record) => getActiveDspProviderDisplayName(record).trim() || record.providerId);
-    const checked =
+    const features = plugin.manifest.requires?.features;
+    const featureList = Array.isArray(features) ? features : [];
+    const removeData =
+      !plugin.invalid &&
+      !plugin.error &&
+      featureList.includes(PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE);
+    const removeEngines =
       plugin.manifest.capabilities?.dspInstall === true &&
-      Array.isArray(plugin.manifest.requires?.features) &&
-      plugin.manifest.requires.features.includes(PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE);
-    return { names, checked };
+      featureList.includes(PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE);
+    return { removeData, engineNames, removeEngines };
   };
 
   /** 卸载提交后的归属释放；成功才清除 pending，失败保留供启动重放。 */
@@ -445,7 +456,7 @@ export const createPluginDspEngineApi = (deps: PluginDspEngineApiDeps) => {
 
   return {
     installDspEngine,
-    getUninstallEngines,
+    getUninstallOptions,
     releaseAfterUninstall,
     replayPendingReleases,
   };

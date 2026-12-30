@@ -81,6 +81,7 @@ ctx.lyrics.registerCandidateProvider('local', {
 - 声明 `backups` 能力的插件可以通过 `ctx.backups` 创建、检查和恢复备份，也可以用 `registerProvider()` 将插件提供的存储位置接入主程序“备份与恢复”界面；创建与恢复均需用户在宿主确认框中授权，备份内容本身不加密。
 - 声明 `capabilities.dspInstall: true` 且 `requires.features` 包含 `"audio.dsp.install"` 的插件，可在激活后调用 `await ctx.audio.installDspEngine(relativePath, sha256)` 安装包内原生音效引擎。参数与权限口径：
   - `capabilities.dspInstall` 必须是布尔值；声明它为 `true` 时 `requires.features` 必须包含 `"audio.dsp.install"`。可选声明 `"audio.dsp.removeOnUninstall"`（前提是已声明 `dspInstall`），只影响卸载弹窗中删除独占引擎选项的默认勾选状态，不改变用户手动选择。未知 feature 字符串仅做格式校验，不判无效。
+- 在 `requires.features` 中声明 `"storage.removeOnUninstall"` 可让卸载确认框默认勾选「同时删除插件私有数据」，省略时默认保留。插件清单存在错误（`invalid` 或 `error` 非空）时即使声明该 feature 也不默认勾选。私有数据与独占音效引擎的默认勾选相互独立，用户在确认前可分别改选，确认卸载后才按最终勾选执行；每次打开弹窗都按当前清单声明重置，不沿用上次取消的结果。授权目录中的文件始终保留。
   - 第一层门禁在插件上下文同步检查 `capabilities.dspInstall`，未声明时同步抛错、不触达宿主 IPC；主进程再按安全模式、插件存在/有效、版本兼容、已启用、已声明能力的顺序二次校验。未声明能力时返回/抛出错误 `code: 'CapabilityDenied'`。
   - `relativePath` 必须是插件安装目录内的干净 POSIX 相对路径（长度 1–512，不含反斜杠 `\`、`:`、控制或格式字符，规范化后与原串完全一致），后缀须为当前平台动态库（Windows `.dll`、macOS `.dylib`、Linux `.so`），真实文件必须仍在插件目录内且大小在 1 字节至 256 MiB 之间；`sha256` 必须是 64 位十六进制摘要。
   - 首次安装按「插件 id + 包内相对路径」弹原生确认框（按钮「允许并记住 / 取消」，默认取消），授权记录绑定插件版本、相对路径和 SHA-256；插件版本、路径或摘要变化后重新询问。卸载插件时清除该插件的全部音效引擎授权记录。等待确认期间若插件被停用、卸载、版本变化或安全模式开启，确认结果不会写入授权也不会继续安装。

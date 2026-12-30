@@ -770,7 +770,7 @@ const pluginDspEngineApi = createPluginDspEngineApi({
 });
 
 export const installPluginDspEngine = pluginDspEngineApi.installDspEngine;
-export const getPluginUninstallEngines = pluginDspEngineApi.getUninstallEngines;
+export const getPluginUninstallOptions = pluginDspEngineApi.getUninstallOptions;
 export const replayPendingPluginDspReleases = pluginDspEngineApi.replayPendingReleases;
 
 export const assertPluginTcpAccess = (pluginId: string) => {

@@ -163,8 +163,8 @@ import type {
   PluginSqliteStatement,
   PluginInstalledDspEngine,
   PluginInstallDspEngineResult,
-  PluginUninstallDspEngines,
   PluginUninstallOptions,
+  PluginUninstallPreviewOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -1486,11 +1486,11 @@ contextBridge.exposeInMainWorld('electron', {
         Object.defineProperty(error, 'canceled', { value: true, enumerable: true });
       throw error;
     },
-    getUninstallEngines: (pluginId: string) =>
+    getUninstallOptions: (pluginId: string) =>
       ipcRenderer.invoke(
-        'plugins:dsp-engines:uninstall-preview',
+        'plugins:uninstall-preview',
         pluginId,
-      ) as Promise<PluginUninstallDspEngines>,
+      ) as Promise<PluginUninstallPreviewOptions>,
     uninstall: (pluginId: string, options?: PluginUninstallOptions) =>
       ipcRenderer.invoke('plugins:uninstall', pluginId, options) as Promise<PluginUninstallResult>,
     markStartup: (pluginIds: string[]) =>

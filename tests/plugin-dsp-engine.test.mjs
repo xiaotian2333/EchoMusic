@@ -10,6 +10,7 @@ import { transformSync } from 'esbuild';
 import {
   PLUGIN_DSP_INSTALL_FEATURE,
   PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE,
+  PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE,
   validatePluginFeaturesRequirement,
 } from '../src/shared/plugins.ts';
 
@@ -39,7 +40,10 @@ const loadModule = () => {
   const localRequire = (id) => {
     if (id === 'fs/promises' || id === 'path') return require(id);
     if (id === '../../shared/plugins') {
-      return { PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE: 'audio.dsp.removeOnUninstall' };
+      return {
+        PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE: 'audio.dsp.removeOnUninstall',
+        PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE: 'storage.removeOnUninstall',
+      };
     }
     if (id === '../storage/kv') return { getKvStorage: () => ({}) };
     if (id === '../ipc/dialogHost') return { showMessageBoxSafely: async () => ({ response: 1 }) };
@@ -116,6 +120,9 @@ const fixture = async (overrides = {}) => {
         features: [
           PLUGIN_DSP_INSTALL_FEATURE,
           ...(overrides.removeOnUninstall ? [PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE] : []),
+          ...(overrides.storageRemoveOnUninstall
+            ? [PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE]
+            : []),
         ],
       },
     },
@@ -382,9 +389,10 @@ test('卸载预览只列独占引擎并按 feature 默认勾选；释放 pending
     { providerId: 'manual', manifestJson: JSON.stringify({ displayName: '手动音效' }) },
   ];
   const api = lib.createPluginDspEngineApi({ ...f.deps, listProviders: async () => records });
-  assert.deepEqual(await api.getUninstallEngines(f.plugin.id), {
-    names: ['独占音效'],
-    checked: true,
+  assert.deepEqual(await api.getUninstallOptions(f.plugin.id), {
+    removeData: false,
+    engineNames: ['独占音效'],
+    removeEngines: true,
   });
 
   // 释放失败 -> pending 保留，重放时完成。
@@ -426,16 +434,83 @@ test('卸载预览只列独占引擎并按 feature 默认勾选；释放 pending
   assert.deepEqual(f.kv.get('plugins:pending-dsp-releases') ?? {}, {});
   assert.deepEqual(f.releases.at(-1), { pluginId: f.plugin.id, remove: false });
 
-  // 未声明默认勾选 feature 时 checked=false。
+  // 未声明默认勾选 feature 时 removeEngines=false。
   f.plugin.manifest.requires.features = [PLUGIN_DSP_INSTALL_FEATURE];
   const uncheckedApi = lib.createPluginDspEngineApi({
     ...f.deps,
     listProviders: async () => records,
   });
-  assert.deepEqual(await uncheckedApi.getUninstallEngines(f.plugin.id), {
-    names: ['独占音效'],
-    checked: false,
+  assert.deepEqual(await uncheckedApi.getUninstallOptions(f.plugin.id), {
+    removeData: false,
+    engineNames: ['独占音效'],
+    removeEngines: false,
   });
+});
+
+test('卸载预览支持 storage.removeOnUninstall 默认勾选私有数据且与独占引擎独立、无效插件不默认勾选', async (t) => {
+  assert.equal(PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE, 'storage.removeOnUninstall');
+  const f = await fixture({ storageRemoveOnUninstall: true });
+  t.after(() => fs.rm(f.plugin.directory, { recursive: true, force: true }));
+  const records = [
+    {
+      providerId: 'solo',
+      pluginOwners: [f.plugin.id],
+      manifestJson: JSON.stringify({ displayName: '独占音效' }),
+    },
+  ];
+
+  // 只声明 storage.removeOnUninstall：仅默认勾选私有数据，不连带勾选引擎。
+  const dataOnlyApi = lib.createPluginDspEngineApi({
+    ...f.deps,
+    listProviders: async () => records,
+  });
+  assert.deepEqual(await dataOnlyApi.getUninstallOptions(f.plugin.id), {
+    removeData: true,
+    engineNames: ['独占音效'],
+    removeEngines: false,
+  });
+
+  // 两个 feature 同时声明：两项默认值各自独立计算。
+  f.plugin.manifest.requires.features.push(PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE);
+  const bothApi = lib.createPluginDspEngineApi({
+    ...f.deps,
+    listProviders: async () => records,
+  });
+  assert.deepEqual(await bothApi.getUninstallOptions(f.plugin.id), {
+    removeData: true,
+    engineNames: ['独占音效'],
+    removeEngines: true,
+  });
+
+  // 插件清单存在错误（invalid 或 error 非空）时即使声明 feature 也不默认勾选删除私有数据。
+  f.plugin.invalid = true;
+  assert.equal((await bothApi.getUninstallOptions(f.plugin.id)).removeData, false);
+  f.plugin.invalid = false;
+  f.plugin.error = '清单解析失败';
+  assert.equal((await bothApi.getUninstallOptions(f.plugin.id)).removeData, false);
+  f.plugin.error = '';
+
+  // 插件不存在时返回全 false 与空引擎列表。
+  const missingApi = lib.createPluginDspEngineApi({
+    ...f.deps,
+    findPlugin: () => null,
+  });
+  assert.deepEqual(await missingApi.getUninstallOptions('missing'), {
+    removeData: false,
+    engineNames: [],
+    removeEngines: false,
+  });
+
+  // 无 requires.features 字段时默认不勾选私有数据。
+  delete f.plugin.manifest.requires.features;
+  assert.equal((await bothApi.getUninstallOptions(f.plugin.id)).removeData, false);
+});
+
+test('validatePluginFeaturesRequirement 允许声明 storage.removeOnUninstall 且不要求 dspInstall', () => {
+  assert.equal(
+    validatePluginFeaturesRequirement([PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE], false),
+    '',
+  );
 });
 
 test('前端 ctx.audio.installDspEngine 未声明能力同步抛错且不触达桥接 IPC', async () => {

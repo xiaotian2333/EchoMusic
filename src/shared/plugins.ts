@@ -887,6 +887,8 @@ export const validatePluginPlatformsRequirement = (value: unknown): string => {
 /** 插件包内原生音效引擎安装与卸载默认勾选特性名，与 Next 的 requires.features 对齐 */
 export const PLUGIN_DSP_INSTALL_FEATURE = 'audio.dsp.install';
 export const PLUGIN_DSP_REMOVE_ON_UNINSTALL_FEATURE = 'audio.dsp.removeOnUninstall';
+/** 卸载插件时默认勾选删除私有数据的特性名，与 Next 的 requires.features 对齐 */
+export const PLUGIN_STORAGE_REMOVE_ON_UNINSTALL_FEATURE = 'storage.removeOnUninstall';
 
 /**
  * 校验 manifest.requires.features 格式及音效引擎交叉依赖。
@@ -1190,7 +1192,7 @@ export interface EchoPluginManifest {
     echoMusicVersion?: string;
     /** 声明插件支持的平台（windows/macos/linux），省略表示全部平台 */
     platforms?: PluginPlatform[];
-    /** 声明依赖的特性名（含音效引擎 audio.dsp.install / audio.dsp.removeOnUninstall） */
+    /** 声明依赖的特性名（含音效引擎 audio.dsp.install / audio.dsp.removeOnUninstall 与私有数据 storage.removeOnUninstall） */
     features?: string[];
   };
   /** 按系统和架构分包下载；仅在 requires.platforms 非空时生效 */
@@ -1492,10 +1494,14 @@ export interface PluginUninstallOptions {
   removeEngines?: boolean;
 }
 
-/** 卸载确认框中展示的可删除独占引擎信息。 */
-export interface PluginUninstallDspEngines {
-  names: string[];
-  checked: boolean;
+/** 卸载确认框的初始勾选状态与可删除独占引擎信息（仅作默认值，最终删除以用户确认值为准）。 */
+export interface PluginUninstallPreviewOptions {
+  /** 是否默认勾选删除私有数据（声明 storage.removeOnUninstall 且插件清单无错误时） */
+  removeData: boolean;
+  /** 当前插件独占的音效引擎显示名列表 */
+  engineNames: string[];
+  /** 是否默认勾选删除独占音效引擎 */
+  removeEngines: boolean;
 }
 
 /** 插件安装包内音效引擎成功后的返回对象（键集合固定为 id/name/version）。 */

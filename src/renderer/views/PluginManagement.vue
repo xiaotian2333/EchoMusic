@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Tooltip from '@/components/ui/Tooltip.vue';
 import { useRouteTabs } from '@/composables/useRouteTabs';
+import { usePluginUninstallSelection } from '@/composables/usePluginUninstallSelection';
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { Icon } from '@iconify/vue';
@@ -60,10 +61,17 @@ const isRefreshing = ref(false);
 const isSafeModeBusy = ref(false);
 const isUninstalling = ref(false);
 const pendingUninstallPluginId = ref('');
-const removePluginData = ref(false);
-const removePluginEngines = ref(false);
-const uninstallEngineNames = ref<string[]>([]);
-let uninstallPreviewRevision = 0;
+const {
+  removePluginData,
+  removePluginEngines,
+  uninstallEngineNames,
+  isUninstallPreviewLoading,
+  resetPreview,
+  cancelPreview,
+  setRemovePluginData,
+  setRemovePluginEngines,
+  getConfirmedRemoveEngines,
+} = usePluginUninstallSelection();
 const busyPluginIds = ref<Set<string>>(new Set());
 const failedPluginIconIds = ref<Set<string>>(new Set());
 
@@ -179,7 +187,10 @@ const pendingUninstallRecord = computed(
 const showUninstallDialog = computed({
   get: () => Boolean(pendingUninstallPluginId.value),
   set: (open: boolean) => {
-    if (!open && !isUninstalling.value) pendingUninstallPluginId.value = '';
+    if (!open && !isUninstalling.value) {
+      cancelPreview();
+      pendingUninstallPluginId.value = '';
+    }
   },
 });
 
@@ -235,30 +246,15 @@ const toggleSafeMode = async (enabled: boolean) => {
 };
 
 const requestUninstallPlugin = (pluginId: string) => {
-  const revision = ++uninstallPreviewRevision;
-  removePluginData.value = false;
-  removePluginEngines.value = false;
-  uninstallEngineNames.value = [];
   pendingUninstallPluginId.value = pluginId;
-  const query = window.electron.plugins?.getUninstallEngines;
-  if (!query) return;
-  void query(pluginId)
-    .then((info) => {
-      if (revision !== uninstallPreviewRevision || pendingUninstallPluginId.value !== pluginId)
-        return;
-      uninstallEngineNames.value = info.names;
-      removePluginEngines.value = info.names.length > 0 && info.checked;
-    })
-    .catch(() => {
-      // 查询独占引擎失败时不展示复选框，不影响插件本身卸载。
-    });
+  resetPreview(pluginId, window.electron.plugins?.getUninstallOptions);
 };
 
 const confirmUninstallPlugin = async () => {
   const target = pendingUninstallRecord.value;
-  if (!target || isUninstalling.value) return;
+  if (!target || isUninstalling.value || isUninstallPreviewLoading.value) return;
   const pluginId = target.descriptor.id;
-  const removeEngines = uninstallEngineNames.value.length > 0 && removePluginEngines.value;
+  const removeEngines = getConfirmedRemoveEngines();
   const next = new Set(busyPluginIds.value);
   next.add(pluginId);
   busyPluginIds.value = next;
@@ -269,6 +265,7 @@ const confirmUninstallPlugin = async () => {
       removeEngines,
     });
     toastStore.actionCompleted('插件已卸载');
+    cancelPreview();
     pendingUninstallPluginId.value = '';
   } catch (error) {
     toastStore.warning(error instanceof Error ? error.message : '插件卸载失败');
@@ -719,7 +716,7 @@ const getPluginAccentStyle = (pluginId: string) => {
           :model-value="removePluginData"
           :disabled="isUninstalling"
           aria-label="同时删除插件私有数据"
-          @update:model-value="removePluginData = $event === true"
+          @update:model-value="setRemovePluginData($event === true)"
         />
         同时删除插件私有数据（用户授权目录中的文件会保留）
       </label>
@@ -728,7 +725,7 @@ const getPluginAccentStyle = (pluginId: string) => {
           :model-value="removePluginEngines"
           :disabled="isUninstalling"
           aria-label="同时删除音效引擎"
-          @update:model-value="removePluginEngines = $event === true"
+          @update:model-value="setRemovePluginEngines($event === true)"
         />
         同时删除音效引擎「{{ uninstallEngineNames.join('、') }}」
       </label>
@@ -737,6 +734,7 @@ const getPluginAccentStyle = (pluginId: string) => {
           variant="danger"
           size="default"
           :loading="isUninstalling"
+          :disabled="isUninstallPreviewLoading"
           @click="confirmUninstallPlugin"
         >
           卸载

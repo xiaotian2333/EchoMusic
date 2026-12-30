@@ -151,8 +151,8 @@ import type {
   PluginSqliteRunResult,
   PluginSqliteStatement,
   PluginInstalledDspEngine,
-  PluginUninstallDspEngines,
   PluginUninstallOptions,
+  PluginUninstallPreviewOptions,
   PluginUninstallResult,
   PluginWebServerCloseResult,
   PluginWebServerListenOptions,
@@ -604,7 +604,7 @@ export interface IElectronAPI {
       relativePath: string,
       sha256: string,
     ) => Promise<PluginInstalledDspEngine>;
-    getUninstallEngines: (pluginId: string) => Promise<PluginUninstallDspEngines>;
+    getUninstallOptions: (pluginId: string) => Promise<PluginUninstallPreviewOptions>;
     uninstall: (
       pluginId: string,
       options?: PluginUninstallOptions,

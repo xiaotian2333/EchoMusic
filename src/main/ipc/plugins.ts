@@ -77,7 +77,7 @@ import {
   deletePluginFile,
   getPluginData,
   getPluginDirectory,
-  getPluginUninstallEngines,
+  getPluginUninstallOptions,
   installPluginDspEngine,
   getPluginFileUrl,
   getPluginWebServerStatusForPlugin,
@@ -667,9 +667,8 @@ export const registerPluginHandlers = (context: IpcContext) => {
     async (_event, pluginId: string, relativePath: string, sha256: string) =>
       installPluginDspEngine(pluginId, relativePath, sha256),
   );
-  ipcRegistry.registerHandler(
-    'plugins:dsp-engines:uninstall-preview',
-    async (_event, pluginId: string) => getPluginUninstallEngines(pluginId),
+  ipcRegistry.registerHandler('plugins:uninstall-preview', async (_event, pluginId: string) =>
+    getPluginUninstallOptions(pluginId),
   );
   ipcRegistry.registerHandler(
     'plugins:uninstall',
