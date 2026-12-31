@@ -213,9 +213,9 @@ const builtinSidebarSections = [
   },
   {
     id: 'library',
-    title: '我的乐库',
+    title: '我的音乐',
     order: 200,
-    collapsible: false,
+    collapsible: true,
     items: [
       {
         id: 'favorites',
@@ -417,8 +417,9 @@ const allMenuGroups = computed(() =>
 
 const isSectionCollapsed = (section: { id: string; collapsible?: boolean }) =>
   section.collapsible && (settingStore.sidebarSectionCollapsed[section.id] ?? false);
+// 对齐 Next：分组折叠只收起展开态列表，窄栏（rail）图标仍保留显示。
 const visibleRailMenuGroups = computed(() =>
-  allMenuGroups.value.filter((group) => group.isRailVisible && !isSectionCollapsed(group)),
+  allMenuGroups.value.filter((group) => group.isRailVisible),
 );
 const toggleSection = (section: { id: string; collapsible?: boolean }) => {
   if (!section.collapsible) return;
@@ -539,10 +540,7 @@ const playlistEditSection = computed<SidebarSection>(() => {
 const editableMenuGroups = computed(() => {
   const sections = resolveSidebarLayout(rawMenuGroups.value, settingStore.sidebarLayout, {
     includeHidden: true,
-  }).map((section) => ({
-    ...section,
-    title: section.id === 'library' ? '音乐菜单' : section.title,
-  }));
+  });
   const playlistSection = playlistEditSection.value;
   return [
     ...sections,
@@ -1033,7 +1031,6 @@ watch(
           <div v-if="allMenuGroups.length" class="sidebar-menu-groups">
             <div v-for="group in allMenuGroups" :key="group.id" class="mb-1.5 last:mb-0">
               <h2
-                v-if="group.id !== 'library'"
                 class="sidebar-section-header px-3.5 text-[11px] font-semibold text-text-secondary uppercase tracking-[0.5px] mb-2 flex items-center gap-1 select-none"
                 :class="group.collapsible ? 'cursor-pointer' : 'cursor-default'"
                 @click="toggleSection(group)"
@@ -1557,7 +1554,8 @@ watch(
 
 .sidebar-menu-groups {
   padding: 0 16px;
-  margin-top: var(--sidebar-section-gap);
+  /* 与相邻分组之间的 mb-1.5（6px）间距保持一致，不再叠加整段分区大间隔 */
+  margin-top: 6px;
 }
 
 .sidebar-playlist-header {
